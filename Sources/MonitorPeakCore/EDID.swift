@@ -39,12 +39,13 @@ public struct EDID {
                 throw PeakError("EDID ブロックのチェックサムが不正です")
             }
             guard base > 0, bytes[base] == 2 else { continue }
-            guard bytes[base + 1] >= 3 else {
+            guard bytes[base + 1] == 3 else {
                 throw PeakError("未対応の CTA リビジョンです")
             }
             let end = Int(bytes[base + 2])
             if end == 0 {
-                guard bytes[base + 4..<base + 127].allSatisfy({ $0 == 0 }) else {
+                guard bytes[base + 3] & 15 == 0,
+                      bytes[base + 4..<base + 127].allSatisfy({ $0 == 0 }) else {
                     throw PeakError("CTA のデータ領域が不正です")
                 }
                 continue
@@ -76,7 +77,7 @@ public struct EDID {
         }
         let start = candidate.index
         guard bytes[start + 2] & 4 != 0 else { throw PeakError("PQ 非対応です") }
-        guard bytes[start + 2] & 0xC0 == 0, bytes[start + 3] == 1 else {
+        guard bytes[start + 2] & 0xF0 == 0, bytes[start + 3] == 1 else {
             throw PeakError("HDR Static Metadata のフラグに対応していません")
         }
         guard candidate.length >= 4, bytes[start + 4] != 0 else {
