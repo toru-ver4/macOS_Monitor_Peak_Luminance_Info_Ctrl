@@ -6,7 +6,9 @@ private let help = """
 使い方  monitor-peak [--demo [--demo-root DIR]] コマンド
   list                               外付け候補と選択 ID
   status                             現在値・仮想モード・復旧記録
+  diagnose                           照合状況と取得元を読み取り専用で診断
   preview [--display ID] NITS          変更案
+  backup  [--display ID]               照合済みの元 EDID を保存
   apply   [--display ID] NITS --accept-risk
   watch   [--display ID] NITS --accept-risk
   stop | reset                       監視を停止して所有する変更を解除
@@ -14,7 +16,7 @@ private let help = """
   help                               このヘルプ
 
 apply は一時モード、watch はスリープ復帰を監視します。
-適用後は 15 秒以内に「yes」と入力し、終了時は Ctrl+C で解除します。
+適用後は期限内に表示された確認番号を入力し、終了時は Ctrl+C で解除します。
 """
 
 private func stderr(_ message: String) {
@@ -26,10 +28,9 @@ private struct UsageError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-private final class PromptState {
+private final class InterruptState {
     private let lock = NSLock()
     private var interrupted = false
-    private var reply: Bool?
 
     func interrupt() {
         lock.lock()
@@ -37,38 +38,97 @@ private final class PromptState {
         lock.unlock()
     }
 
-    func ask() {
-        DispatchQueue.global().async {
-            let approved = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines) == "yes"
-            self.lock.lock()
-            self.reply = approved
-            self.lock.unlock()
-        }
-    }
-
-    func take() -> (Bool, Bool?) {
+    func received() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let value = reply
-        reply = nil
-        return (interrupted, value)
+        return interrupted
     }
 }
 
-private func describe(_ screen: DisplaySnapshot, detailed: Bool) {
-    let peak = Result { try EDID(screen.registryEDID) }
+private struct ConfirmationInput {
+    private var partial: [UInt8] = []
+    private var discardLine = false
+    private(set) var closed = false
+
+    mutating func startPrompt() throws {
+        if isatty(STDIN_FILENO) == 1 {
+            guard tcflush(STDIN_FILENO, TCIFLUSH) == 0 else { throw PeakError("端末の事前入力を消去できません") }
+            discardLine = false
+        } else {
+            for _ in 0..<16 {
+                guard let bytes = try readAvailable() else {
+                    discardLine = discardLine || !partial.isEmpty
+                    partial.removeAll()
+                    return
+                }
+                _ = lines(from: bytes, accepting: false)
+            }
+            throw PeakError("確認前の入力を消去できません")
+        }
+        partial.removeAll()
+    }
+
+    mutating func responds(to challenge: ConfirmationChallenge?) throws -> Bool {
+        guard let bytes = try readAvailable() else { return false }
+        return lines(from: bytes, accepting: challenge != nil).contains { $0 == challenge?.code }
+    }
+
+    private mutating func readAvailable() throws -> [UInt8]? {
+        guard !closed else { return nil }
+        var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&descriptor, 1, 0)
+        if ready == 0 || (ready < 0 && errno == EINTR) { return nil }
+        guard ready > 0, (descriptor.revents & Int16(POLLIN | POLLHUP)) != 0 else {
+            throw PeakError("端末の入力を監視できません")
+        }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let count = read(STDIN_FILENO, &buffer, buffer.count)
+        if count < 0 && (errno == EINTR || errno == EAGAIN) { return nil }
+        guard count >= 0 else { throw PeakError("端末の入力を読み取れません") }
+        if count == 0 { closed = true; return nil }
+        return Array(buffer.prefix(count))
+    }
+
+    private mutating func lines(from bytes: [UInt8], accepting: Bool) -> [String] {
+        var result: [String] = []
+        for byte in bytes {
+            if byte == 10 {
+                if accepting, !discardLine, let line = String(bytes: partial, encoding: .utf8) {
+                    result.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                partial.removeAll(keepingCapacity: true)
+                discardLine = false
+            } else if !accepting || partial.count >= 64 {
+                discardLine = true
+            } else if !discardLine {
+                partial.append(byte)
+            }
+        }
+        return result
+    }
+}
+
+private func describe(_ screen: DisplaySnapshot, detailed: Bool, diagnostic: Bool) {
     let value: String
-    switch peak {
-    case .success(let edid):
-        value = String(format: "%.2f nits（コード %d）", EDID.nits(edid.maximumCode), edid.maximumCode)
-    case .failure(let error): value = error.localizedDescription
+    if let issue = screen.issue {
+        value = issue
+    } else {
+        switch Result(catching: { try EDID(screen.registryEDID) }) {
+        case .success(let edid):
+            value = String(format: "%.2f nits（コード %d）", EDID.nits(edid.maximumCode), edid.maximumCode)
+        case .failure(let error): value = error.localizedDescription
+        }
     }
-    print("\(screen.selectionID)  \(screen.model)  \(value)")
+    let number = screen.displayID.map { "画面 \($0)  " } ?? ""
+    print("\(number)\(screen.selectionID)  \(screen.model)  \(value)")
     if detailed {
-        let virtual = screen.virtualModeKnown ? (screen.virtualMode ? "有効" : "解除済み") : "不明"
-        print("  仮想モード \(virtual)、HDR \(screen.hdrEnabled ? "有効" : "オフまたは不明")、\(screen.displayMode)、潜在 EDR \(screen.potentialEDR)")
-        if screen.registryEDID != screen.serviceEDID { print("  EDID の二経路が一致していません") }
+        let virtual = screen.virtualMode.map { $0 ? "有効" : "解除済み" } ?? "不明"
+        print("  仮想モード \(virtual)、HDR \(screen.hdr.rawValue)、\(screen.displayMode)、潜在 EDR \(screen.potentialEDR)")
     }
+    do { _ = try originalEDID(screen) }
+    catch where error.localizedDescription != value { print("  \(error.localizedDescription)") }
+    catch {}
+    if diagnostic { screen.diagnostics.forEach { print("  \($0)") } }
 }
 
 private func run(_ arguments: [String]) throws -> Int32 {
@@ -87,11 +147,12 @@ private func run(_ arguments: [String]) throws -> Int32 {
     let command = args.first ?? "help"
     if ["help", "--help", "-h"].contains(command) { print(help); return 0 }
 
-    guard ["list", "status", "preview", "apply", "watch", "stop", "reset", "recover"].contains(command) else {
+    guard ["list", "status", "diagnose", "preview", "backup", "apply", "watch", "stop", "reset", "recover"].contains(command) else {
         throw UsageError("不明なコマンドです")
     }
     var options = Array(args.dropFirst())
-    let selects = ["preview", "apply", "watch"].contains(command)
+    let takesNits = ["preview", "apply", "watch"].contains(command)
+    let selects = takesNits || command == "backup"
     var selected: String?
     if selects, let start = options.firstIndex(of: "--display") {
         guard start + 1 < options.count else { throw UsageError("画面 ID を指定してください") }
@@ -105,7 +166,7 @@ private func run(_ arguments: [String]) throws -> Int32 {
         options.remove(at: consent)
     }
     let nits: Double?
-    if selects {
+    if takesNits {
         guard options.count == 1, let value = Double(options[0]), value.isFinite else {
             throw UsageError("有限の nits 数値を 1 つ指定してください")
         }
@@ -115,14 +176,16 @@ private func run(_ arguments: [String]) throws -> Int32 {
         nits = nil
     }
 
-    let root = try demo ? (demoRoot ?? ExecutionEnvironment.demoDirectory()) : nil
+    let root = demo ? (demoRoot ?? ExecutionEnvironment.newDemoRoot()) : nil
+    let readOnly = ["list", "status", "diagnose", "preview"].contains(command)
+    let environment = root.map(ExecutionEnvironment.demo) ?? .live
     defer {
-        if demoRoot == nil, let root, let store = try? RecoveryStore(root: root),
-           (try? store.hasRecoveryRecord()) == false {
+        if !readOnly, demoRoot == nil, command != "backup", let root,
+           FileManager.default.fileExists(atPath: root.path),
+           (try? environment.recoveryStatus()) == "復旧記録なし" {
             try? FileManager.default.removeItem(at: root)
         }
     }
-    let environment = root.map(ExecutionEnvironment.demo) ?? .live
     if command == "stop" || command == "reset" {
         print(try environment.stop())
         return 0
@@ -131,82 +194,105 @@ private func run(_ arguments: [String]) throws -> Int32 {
         print(try environment.checkRecovery() ?? "復旧対象はありません")
         return 0
     }
-    do {
-        if let result = try environment.checkRecovery() {
-            print(result)
-            if writes { throw PeakError("前回の復旧を確認しました。対象を再選択してください") }
+    if writes, !demo {
+        guard isatty(STDIN_FILENO) == 1, isatty(STDOUT_FILENO) == 1,
+              tcgetpgrp(STDIN_FILENO) == getpgrp(), tcgetpgrp(STDOUT_FILENO) == getpgrp() else {
+            throw UsageError("apply / watch には前面の対話端末に接続した標準入力と標準出力が必要です")
         }
-    } catch is BusyError where command == "status" || command == "list" {
-        stderr("監視中のセッションがあります")
+    }
+    if writes, let result = try environment.checkRecovery() {
+        print(result)
+        throw PeakError("前回の復旧を確認しました。対象を再選択してください")
+    }
+    var recoveryStatusFailed = false
+    if readOnly {
+        do { print(try environment.recoveryStatus()) }
+        catch where command == "diagnose" {
+            stderr("復旧記録を確認できません。\(error.localizedDescription)")
+            recoveryStatusFailed = true
+        }
     }
     let screens = try environment.backend().displays()
     if !selects {
-        if screens.isEmpty { print("個体・接続を照合できる外付け候補がありません") }
-        screens.forEach { describe($0, detailed: command == "status") }
-        if command == "status" {
-            print(try RecoveryStore(root: environment.root).hasRecoveryRecord() ? "復旧記録あり" : "復旧記録なし")
-        }
-        return 0
+        screens.forEach { describe($0, detailed: command != "list", diagnostic: command == "diagnose") }
+        if screens.isEmpty { print("外付けディスプレイがありません") }
+        if recoveryStatusFailed { return 1 }
+        let eligible = screens.contains { (try? supportedEDID($0)) != nil }
+        return command == "diagnose" || eligible ? 0 : 1
     }
 
-    let eligible = screens.filter { (try? originalEDID($0)) != nil }
-    let matches = selected.map { selection in screens.filter { $0.selectionID == selection } }
-        ?? (eligible.isEmpty ? screens : eligible)
-    guard matches.count == 1, let screen = matches.first, let nits else {
-        throw UsageError("list の結果から --display ID で対象を 1 台選んでください")
+    let screen: DisplaySnapshot
+    do { screen = try selectDisplay(selected, in: screens) }
+    catch where !screens.isEmpty { throw UsageError(error.localizedDescription) }
+    if command == "backup" {
+        print("バックアップ \(try environment.backup(screen).path)")
+        return 0
     }
     let edid = try originalEDID(screen)
+    guard let nits else { throw UsageError("nits 数値を指定してください") }
     let preview = try edid.preview(nits)
     print(String(format: "元 %.2f nits、希望 %.2f nits → %.2f nits（コード %d）",
                  EDID.nits(edid.maximumCode), preview.requested, preview.encoded, preview.code))
     if let old = preview.originalMinimum, let new = preview.encodedMinimum {
         print(String(format: "最低輝度の換算値 %.4f → %.4f nits", old, new))
     } else { print("最低輝度は不明です") }
-    if !writes || preview.data == edid.data { return 0 }
+    if !writes { return 0 }
 
-    let prompt = PromptState()
+    let interrupt = InterruptState()
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let signals = [SIGINT, SIGTERM].map { number in
         let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
-        source.setEventHandler { prompt.interrupt() }
+        source.setEventHandler { interrupt.interrupt() }
         source.resume()
         return source
     }
     defer { signals.forEach { $0.cancel() } }
     let request = ApplyRequest(snapshot: screen, nits: nits, mode: command == "watch" ? .persistent : .temporary)
     let child = try MonitorProcess(environment: environment, request: request)
-    var previous: String?
-    var waiting = false
-    while true {
-        let (interrupted, response) = prompt.take()
-        if interrupted || response == false {
-            try child.stopAndWait()
-            print("解除しました")
-            return interrupted ? 130 : 1
-        }
-        if response == true { try child.confirm() }
-        if let state = try child.state() {
-            if state.message != previous { print(state.message); fflush(stdout); previous = state.message }
-            switch state.phase {
-            case .confirm:
-                if !waiting {
-                    print("画面を確認できたら期限内に yes と入力してください。")
-                    fflush(stdout)
-                    prompt.ask()
-                    waiting = true
-                }
-            case .active, .sleeping: waiting = false
-            case .failed:
+    do {
+        var previous: String?
+        var prompted: UUID?
+        var replied: UUID?
+        var input = ConfirmationInput()
+        while true {
+            if interrupt.received() {
                 try child.stopAndWait()
-                return 1
-            case .restored, .unchanged:
-                try child.stopAndWait()
-                return 0
-            case .starting: break
+                print("停止しました")
+                return 130
             }
+            var challenge: ConfirmationChallenge?
+            if let state = try child.state() {
+                if state.message != previous { print(state.message); fflush(stdout); previous = state.message }
+                switch state.phase {
+                case .confirm:
+                    guard let current = state.confirmation else { throw PeakError("確認要求を取得できません") }
+                    if prompted != current.generation {
+                        try input.startPrompt()
+                        print("画面を確認できたら期限内に確認番号 \(current.code) を入力してください。")
+                        fflush(stdout)
+                        prompted = current.generation
+                    }
+                    if replied != current.generation { challenge = current }
+                case .failed: throw PeakError(state.message)
+                case .restored, .unchanged: return 0
+                case .active, .sleeping, .starting: break
+                }
+            }
+            if try input.responds(to: challenge), let challenge {
+                try child.confirm(generation: challenge.generation)
+                replied = challenge.generation
+            }
+            if input.closed, challenge != nil { throw PeakError("確認前に入力が閉じられました") }
+            Thread.sleep(forTimeInterval: 0.1)
         }
-        Thread.sleep(forTimeInterval: 0.1)
+    } catch {
+        let failure = error.localizedDescription
+        do { try child.stopAndWait() }
+        catch where error.localizedDescription != failure {
+            throw PeakError(failure + "\n" + error.localizedDescription)
+        }
+        throw PeakError(failure)
     }
 }
 

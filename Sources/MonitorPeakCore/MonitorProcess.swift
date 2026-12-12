@@ -25,14 +25,19 @@ public enum ExecutionEnvironment {
               destination.pathComponents.count > temporary.pathComponents.count else {
             throw PeakError("デモの保存先には専用の一時ディレクトリを指定してください")
         }
-        try RecoveryStore.directory(destination)
+        _ = try RecoveryStore.validateDirectory(destination, allowMissing: true)
         return destination
     }
 
-    public static func demoDirectory() throws -> URL {
-        let root = FileManager.default.temporaryDirectory
+    public static func newDemoRoot() -> URL {
+        FileManager.default.temporaryDirectory
             .appendingPathComponent("MonitorPeak-" + UUID().uuidString, isDirectory: true)
-        return try validatedDemoRoot(root)
+    }
+
+    public static func demoDirectory() throws -> URL {
+        let root = try validatedDemoRoot(newDemoRoot())
+        try RecoveryStore.directory(root)
+        return root
     }
 
     public func backend() throws -> DisplayBackend {
@@ -48,9 +53,33 @@ public enum ExecutionEnvironment {
     }
 
     public func checkRecovery() throws -> String? {
+        try checkRecovery(ownedBy: nil)
+    }
+
+    fileprivate func checkRecovery(ownedBy token: UUID?) throws -> String? {
+        guard let record = try RecoveryStore.recoveryRecord(at: root),
+              token == nil || record.token == token else { return nil }
         let store = try RecoveryStore(root: root)
-        guard try store.hasRecoveryRecord() else { return nil }
-        return try DisplaySession.recover(backend: backend(), store: store, boot: bootIdentity())
+        return try DisplaySession.recover(backend: backend(), store: store, boot: bootIdentity(), ownedBy: token)
+    }
+
+    public func recoveryStatus() throws -> String {
+        guard try RecoveryStore.recoveryRecord(at: root) != nil else { return "復旧記録なし" }
+        return "復旧記録あり。監視中は stop で停止できます。残存記録は recover で照合してください。"
+    }
+
+    public func backup(_ selected: DisplaySnapshot) throws -> URL {
+        let store = try RecoveryStore(root: root)
+        let lease = try store.lock()
+        return try withExtendedLifetime(lease) {
+            guard try !store.hasRecoveryRecord() else {
+                throw PeakError("復旧記録があります。stop または recover で照合してください")
+            }
+            let snapshot = try uniqueDisplay(selected.identity, in: backend().displays())
+            let original = try originalEDID(snapshot)
+            guard original.data == selected.registryEDID else { throw PeakError("選択後に元 EDID が変化しました") }
+            return try store.backup(snapshot)
+        }
     }
 
     public func stop() throws -> String {
@@ -100,6 +129,7 @@ private func writeStatus(_ state: SessionStatus, store: RecoveryStore, directory
 public final class MonitorProcess {
     private let environment: ExecutionEnvironment
     private let process = Process()
+    private let token = UUID()
     private let directory: URL
     private var handledExit = false
 
@@ -108,7 +138,6 @@ public final class MonitorProcess {
     public init(environment: ExecutionEnvironment, request: ApplyRequest) throws {
         self.environment = environment
         let store = try RecoveryStore(root: environment.root)
-        let token = UUID()
         directory = environment.sessionDirectory(token)
         try RecoveryStore.directory(directory)
         do {
@@ -134,14 +163,14 @@ public final class MonitorProcess {
         }
         if !handledExit {
             handledExit = true
-            let recovery = try environment.checkRecovery()
-            throw PeakError("監視プロセスが異常終了しました。\(recovery ?? "復旧対象はありません")")
+            let recovery = try environment.checkRecovery(ownedBy: token)
+            throw PeakError("監視プロセスが異常終了しました。\(recovery ?? "この監視プロセスの復旧対象はありません")")
         }
         throw PeakError("監視プロセスが異常終了しました")
     }
 
-    public func confirm() throws {
-        try command("confirm")
+    public func confirm(generation: UUID) throws {
+        try command("confirm", data: Data(generation.uuidString.utf8))
     }
 
     public func stop() throws {
@@ -160,8 +189,8 @@ public final class MonitorProcess {
         throw PeakError("解除を待っています。監視プロセスは親の終了後も復旧を試みます")
     }
 
-    private func command(_ name: String) throws {
-        try RecoveryStore(root: environment.root).write(Data(), to: directory.appendingPathComponent(name))
+    private func command(_ name: String, data: Data = Data()) throws {
+        try RecoveryStore(root: environment.root).write(data, to: directory.appendingPathComponent(name))
     }
 
     deinit {
@@ -195,12 +224,13 @@ public final class MonitorProcess {
             let backend = try environment.backend()
             let alive = { getppid() == parent }
             let stopping = { FileManager.default.fileExists(atPath: directory.appendingPathComponent("stop").path) }
-            let events = environment.isDemo ? nil : SystemDisplayEvents()
+            let events = environment.isDemo ? nil : SystemDisplayEvents(target: request.displayID)
             let worker = DisplaySession(backend: backend, store: store, request: request,
                                         boot: try environment.bootIdentity(), token: token,
                                         now: { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 },
                                         pause: { Thread.sleep(forTimeInterval: 0.2) },
-                                        keepRunning: { alive() && !stopping() && !(events?.hasPendingEvents ?? false) })
+                                        keepRunning: { alive() && !stopping() && !(events?.hasPendingEvents ?? false) },
+                                        connectionInterrupted: { events?.hasPendingConnectionChange ?? false })
             func publish(_ state: SessionStatus) throws {
                 try writeStatus(state, store: store, directory: directory)
             }
@@ -212,11 +242,20 @@ public final class MonitorProcess {
                     let before = worker.status
                     try worker.tick(parentAlive: alive(), stopRequested: stopping(), events: events?.drain() ?? [])
                     let confirmation = directory.appendingPathComponent("confirm")
-                    if FileManager.default.fileExists(atPath: confirmation.path) {
+                    do {
+                        let data = try Data(contentsOf: confirmation)
                         try FileManager.default.removeItem(at: confirmation)
-                        if before.phase == .confirm, worker.status.phase == .confirm { try worker.confirm() }
+                        if let generation = worker.status.confirmation?.generation,
+                           before.confirmation?.generation == generation,
+                           String(data: data, encoding: .utf8).flatMap(UUID.init(uuidString:)) == generation,
+                           alive(), !stopping(), !(events?.hasPendingEvents ?? false) {
+                            try worker.confirm(generation: generation)
+                        }
+                    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                        // No response is waiting.
                     }
-                    if worker.status.phase != before.phase || worker.status.message != before.message {
+                    if worker.status.phase != before.phase || worker.status.message != before.message
+                        || worker.status.confirmation != before.confirmation {
                         try publish(worker.status)
                     }
                     let nextPoll = Date().addingTimeInterval(0.2)
@@ -248,6 +287,7 @@ private final class SystemDisplayEvents {
     private var queue: [SessionEvent] = []
     private var observers: [NSObjectProtocol] = []
     private let center = NSWorkspace.shared.notificationCenter
+    private let target: UInt32?
     private(set) var registered = false
 
     var hasPendingEvents: Bool {
@@ -256,7 +296,14 @@ private final class SystemDisplayEvents {
         return !queue.isEmpty
     }
 
-    init() {
+    var hasPendingConnectionChange: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return queue.contains { $0.affectsConnection(target) }
+    }
+
+    init(target: UInt32?) {
+        self.target = target
         for (name, event) in [(NSWorkspace.willSleepNotification, SessionEvent.sleep),
                               (NSWorkspace.didWakeNotification, .wake)] {
             observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
@@ -264,7 +311,7 @@ private final class SystemDisplayEvents {
             })
         }
         registered = CGDisplayRegisterReconfigurationCallback(displayChanged, Unmanaged.passUnretained(self).toOpaque()) == .success
-        if !registered { append(.connectionChanged) }
+        if !registered { append(.connectionChanged(displayID: nil)) }
     }
 
     deinit {
@@ -273,6 +320,7 @@ private final class SystemDisplayEvents {
     }
 
     func append(_ event: SessionEvent) {
+        if case .connectionChanged = event, !event.affectsConnection(target) { return }
         lock.lock()
         queue.append(event)
         lock.unlock()
@@ -289,7 +337,13 @@ private final class SystemDisplayEvents {
 
 private func displayChanged(_ id: CGDirectDisplayID, _ flags: CGDisplayChangeSummaryFlags,
                             _ context: UnsafeMutableRawPointer?) {
-    guard !flags.intersection([.addFlag, .removeFlag, .enabledFlag, .disabledFlag, .mirrorFlag, .unMirrorFlag]).isEmpty,
-          let context else { return }
-    Unmanaged<SystemDisplayEvents>.fromOpaque(context).takeUnretainedValue().append(.connectionChanged)
+    guard let context else { return }
+    let changes: CGDisplayChangeSummaryFlags = [.addFlag, .removeFlag, .enabledFlag, .disabledFlag, .mirrorFlag, .unMirrorFlag]
+    let layout: CGDisplayChangeSummaryFlags = [.beginConfigurationFlag, .movedFlag, .setMainFlag, .setModeFlag, .desktopShapeChangedFlag]
+    let events = Unmanaged<SystemDisplayEvents>.fromOpaque(context).takeUnretainedValue()
+    if !flags.subtracting(changes.union(layout)).isEmpty {
+        events.append(.connectionChanged(displayID: nil))
+    } else if !flags.intersection(changes).isEmpty {
+        events.append(.connectionChanged(displayID: id == 0 ? nil : id))
+    }
 }

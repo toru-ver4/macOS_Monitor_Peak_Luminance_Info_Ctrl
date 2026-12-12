@@ -29,15 +29,22 @@ public final class DemoBackend: DisplayBackend {
         }
         return [DisplaySnapshot(identity: Self.identity, model: "デモ HDR ディスプレイ",
                                 registryEDID: current ?? Self.original, serviceEDID: current ?? Self.original,
-                                virtualMode: current != nil, hdrEnabled: true, icc: "synthetic",
-                                displayMode: "3840×2160 @ 60 Hz", potentialEDR: 4)]
+                                virtualMode: current != nil, hdr: .enabled, icc: "synthetic",
+                                displayMode: "3840×2160 @ 60 Hz", potentialEDR: 4, displayID: 1,
+                                diagnostics: [
+                                    "合成 IORegistry と AV の EDID は一致",
+                                    "合成 VirtualEDIDMode = \(current == nil ? 0 : 1)",
+                                    "HDR 情報源 合成データ"
+                                ])]
     }
 
-    public func setVirtualEDID(_ edid: Data?, matching snapshot: DisplaySnapshot) throws {
+    public func setVirtualEDID(_ edid: Data?, matching snapshot: DisplaySnapshot,
+                               authorize: () throws -> Void) throws {
         let live = try uniqueDisplay(snapshot.identity, in: displays())
         guard live.registryEDID == snapshot.registryEDID, live.virtualMode == snapshot.virtualMode else {
             throw PeakError("デモの現在値が変わりました")
         }
+        try authorize()
         if let file {
             if let edid { try edid.write(to: file, options: .atomic) }
             else { try FileManager.default.removeItem(at: file) }

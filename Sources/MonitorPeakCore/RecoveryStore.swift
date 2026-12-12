@@ -7,7 +7,11 @@ public func digest(_ data: Data) -> String {
 }
 
 struct RecoveryRecord: Codable {
-    enum Stage: String, Codable { case applying, awaitingConfirmation, confirmed }
+    enum Stage: String, Codable {
+        case applying, applied, awaitingConfirmation, confirmed
+
+        var setterSucceeded: Bool { self != .applying }
+    }
 
     let token: UUID
     let boot: String
@@ -16,9 +20,11 @@ struct RecoveryRecord: Codable {
     let replacement: String
     let icc: String?
     let displayMode: String
+    var displayID: UInt32?
     var stage: Stage = .applying
     var observedMode: String?
     var observedEDR: Double?
+    var connectionInterrupted: Bool?
 }
 
 public final class RecoveryStore {
@@ -36,14 +42,26 @@ public final class RecoveryStore {
         try Self.directory(root)
     }
 
+    private init(readOnly root: URL) throws {
+        self.root = root
+        _ = try Self.validateDirectory(root, allowMissing: true)
+    }
+
     static func directory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        _ = try validateDirectory(url)
+    }
+
+    static func validateDirectory(_ url: URL, allowMissing: Bool = false) throws -> Bool {
         var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+        let result = lstat(url.path, &info)
+        if result == -1 && errno == ENOENT && allowMissing { return false }
+        guard result == 0, info.st_mode & S_IFMT == S_IFDIR,
               info.st_uid == getuid(), info.st_mode & 0o777 == 0o700 else {
             throw PeakError("保存ディレクトリの所有者または権限が不正です")
         }
+        return true
     }
 
     func lock() throws -> ExclusiveLock {
@@ -51,11 +69,15 @@ public final class RecoveryStore {
     }
 
     func load() throws -> RecoveryRecord? {
-        do { return try JSONDecoder().decode(RecoveryRecord.self, from: Data(contentsOf: journal)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        guard let data = try readPrivateIfPresent(journal) else { return nil }
+        return try JSONDecoder().decode(RecoveryRecord.self, from: data)
     }
 
     public func hasRecoveryRecord() throws -> Bool { try load() != nil }
+
+    static func recoveryRecord(at root: URL) throws -> RecoveryRecord? {
+        try RecoveryStore(readOnly: root).load()
+    }
 
     func save(_ record: RecoveryRecord) throws { try write(JSONEncoder().encode(record), to: journal) }
 
@@ -101,12 +123,22 @@ public final class RecoveryStore {
     }
 
     private func readPrivate(_ url: URL) throws -> Data {
+        guard let data = try readPrivateIfPresent(url) else { throw CocoaError(.fileReadNoSuchFile) }
+        return data
+    }
+
+    private func readPrivateIfPresent(_ url: URL) throws -> Data? {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        if fd == -1 && errno == ENOENT { return nil }
+        guard fd >= 0 else { throw systemError("保存ファイルを開く操作") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
         var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_uid == getuid(), info.st_mode & 0o777 == 0o600 else {
             throw PeakError("保存ファイルの権限を確認できません")
         }
-        return try Data(contentsOf: url)
+        return try handle.readToEnd() ?? Data()
     }
 
     func write(_ data: Data, to url: URL, exclusive: Bool = false) throws {

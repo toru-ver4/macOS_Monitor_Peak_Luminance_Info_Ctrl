@@ -2,12 +2,16 @@
 import json
 import os
 from pathlib import Path
+import re
+import select
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 
 CLI = Path(sys.argv.pop(1)).resolve()
@@ -65,10 +69,29 @@ class CLISmoke(unittest.TestCase):
                 continue
 
     def confirm(self, proc):
-        self.wait_for(lambda: self.has_phase("confirm"))
-        proc.stdin.write("yes\n")
-        proc.stdin.flush()
+        code = self.prompt_code(proc)
+        self.send(proc, code)
         self.wait_for(lambda: self.has_phase("active"))
+
+    def prompt_code(self, proc):
+        until = time.monotonic() + 9
+        output = b""
+        while time.monotonic() < until:
+            if not select.select([proc.stdout], [], [], max(0, until - time.monotonic()))[0]:
+                break
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            output += chunk
+            match = re.search(r"確認番号 ([0-9]{8}) を入力", output.decode(errors="replace"))
+            if match:
+                return match[1]
+        self.fail(output.decode(errors="replace"))
+
+    @staticmethod
+    def send(proc, line):
+        proc.stdin.write(line + "\n")
+        proc.stdin.flush()
 
     def assert_restored(self):
         self.wait_for(lambda: not self.override.exists() and not self.record.exists())
@@ -77,11 +100,92 @@ class CLISmoke(unittest.TestCase):
         self.assertIn("使い方", self.run_cli("help").stdout)
         self.assertIn("デモ HDR", self.run_cli("list").stdout)
         self.assertIn("復旧記録なし", self.run_cli("status").stdout)
+        self.assertIn("HDR 情報源 合成データ", self.run_cli("diagnose").stdout)
         self.assertIn("コード 115", self.run_cli("preview", "600").stdout)
         self.run_cli("apply", "400", expected=2)
         self.run_cli("apply", "--display", "wrong", "400", "--accept-risk", expected=2)
         self.assertFalse(self.record.exists())
         self.assertFalse(self.override.exists())
+
+    def test_read_only_commands_do_not_create_root(self):
+        path = self.root / "absent"
+        for args in [("list",), ("status",), ("diagnose",), ("preview", "600")]:
+            with self.subTest(args=args):
+                result = subprocess.run([str(CLI), "--demo", "--demo-root", str(path), *args],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(path.exists())
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_diagnose_reports_corrupt_recovery_and_apply_is_refused(self):
+        self.record.write_bytes(b"{")
+        self.record.chmod(0o600)
+        before = self.record.stat()
+
+        for args in [("diagnose",), ("apply", "400", "--accept-risk"),
+                     ("watch", "400", "--accept-risk")]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args, expected=1)
+                if args[0] == "diagnose":
+                    self.assertIn("復旧記録を確認できません", result.stderr)
+                    self.assertIn("HDR 情報源 合成データ", result.stdout)
+                    self.assertNotIn("復旧記録なし", result.stdout)
+                else:
+                    self.assertEqual(result.stdout, "")
+                self.assertEqual(list(self.root.iterdir()), [self.record])
+                self.assertEqual(self.record.read_bytes(), b"{")
+                after = self.record.stat()
+                self.assertEqual(after.st_mode, before.st_mode)
+                self.assertEqual(after.st_ino, before.st_ino)
+                self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+
+    def test_read_only_commands_preserve_orphaned_recovery(self):
+        proc = self.start()
+        self.confirm(proc)
+        clone = self.root / "orphaned"
+        clone.mkdir(mode=0o700)
+        for file in (self.record, self.override):
+            shutil.copy2(file, clone / file.name)
+        before = {file.name: file.read_bytes() for file in clone.iterdir()}
+        for args, expected in [(("list",), 0), (("status",), 0), (("diagnose",), 0),
+                               (("preview", "600"), 1)]:
+            with self.subTest(args=args):
+                result = subprocess.run([str(CLI), "--demo", "--demo-root", str(clone), *args],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn("復旧記録あり", result.stdout)
+                self.assertEqual({file.name: file.read_bytes() for file in clone.iterdir()}, before)
+        result = subprocess.run([str(CLI), "--demo", "--demo-root", str(clone), "recover"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((clone / self.record.name).exists())
+        self.assertFalse((clone / self.override.name).exists())
+
+    def test_backup_creates_and_reuses_original_without_applying(self):
+        first = self.run_cli("backup")
+        files = list((self.root / "Backups").glob("*.bin"))
+        self.assertEqual(len(files), 1)
+        first_path = Path(first.stdout.strip().removeprefix("バックアップ "))
+        reused_path = Path(self.run_cli("backup").stdout.strip().removeprefix("バックアップ "))
+        self.assertEqual(first_path.resolve(), files[0].resolve())
+        self.assertEqual(reused_path.resolve(), first_path.resolve())
+        self.assertEqual(list((self.root / "Backups").glob("*.bin")), files)
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.override.exists())
+
+    def test_preinput_and_wrong_generation_do_not_confirm(self):
+        proc = self.start()
+        self.send(proc, "yes")
+        code = self.prompt_code(proc)
+        self.send(proc, "yes")
+        directory, = self.root.glob("Session-*")
+        stale = directory / "stale"
+        stale.write_text(str(uuid.uuid4()))
+        stale.replace(directory / "confirm")
+        self.wait_for(lambda: not (directory / "confirm").exists())
+        self.assertTrue(self.has_phase("confirm"))
+        self.send(proc, code)
+        self.wait_for(lambda: self.has_phase("active"))
 
     def test_confirm_and_sigint(self):
         proc = self.start()
@@ -118,6 +222,8 @@ class CLISmoke(unittest.TestCase):
         self.assertNotEqual(worker_pid, proc.pid)
         os.kill(worker_pid, signal.SIGKILL)
         self.assertEqual(proc.wait(timeout=12), 1)
+        self.assertIn("監視プロセスが異常終了しました。両経路で元 EDID と仮想モードの解除を確認しました。",
+                      proc.stderr.read())
         self.assert_restored()
 
 

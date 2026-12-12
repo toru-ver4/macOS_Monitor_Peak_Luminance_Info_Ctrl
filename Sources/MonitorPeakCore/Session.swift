@@ -5,6 +5,11 @@ public let startupWarning = """
 適用法令で認められる範囲で、作者は利用に伴う損害について責任を負いません。
 """
 
+public let manualRecovery = """
+自動再適用を停止しました。内蔵画面など操作できる画面から stop を実行し、戻らなければ Mac 側で映像ケーブルを抜き挿ししてください。必要ならモニターの電源を入れ直すか Mac を再起動し、recover と status で照合してください。
+復旧確認後に、GUI で対象を選び直して適用するか、CLI で apply / watch を再実行してください。
+"""
+
 public enum SessionMode: String, Codable, CaseIterable {
     case temporary, persistent
 }
@@ -14,42 +19,67 @@ public struct ApplyRequest: Codable {
     public let originalHash: String
     public let nits: Double
     public let mode: SessionMode
+    public let displayID: UInt32?
 
     public init(snapshot: DisplaySnapshot, nits: Double, mode: SessionMode) {
         identity = snapshot.identity
         originalHash = digest(snapshot.registryEDID)
         self.nits = nits
         self.mode = mode
+        displayID = snapshot.displayID
     }
 }
 
-public func originalEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
+public func supportedEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
+    if let issue = snapshot.issue { throw PeakError(issue) }
+    guard snapshot.registryEDID == snapshot.serviceEDID else { throw PeakError("二経路の EDID が一致しません") }
+    guard snapshot.virtualMode != nil else { throw PeakError("仮想モードを照合できません") }
     let edid = try EDID(snapshot.registryEDID)
-    guard snapshot.virtualModeKnown, !snapshot.virtualMode, snapshot.registryEDID == snapshot.serviceEDID else {
-        throw PeakError("仮想 EDID が無効であることを両経路で確認できません")
+    switch snapshot.hdr {
+    case .enabled: break
+    case .off: throw PeakError("PQ 対応です。macOS のディスプレイ設定で HDR を有効にしてください")
+    case .unknown: throw PeakError("macOS で HDR が有効かを判定する情報がありません")
     }
-    guard snapshot.hdrEnabled else {
-        throw PeakError("PQ 対応です。macOS のディスプレイ設定で HDR が有効か確認してください")
-    }
+    guard snapshot.canSetVirtualEDID else { throw PeakError("変更用の非公開 IOKit シンボルがありません") }
+    return edid
+}
+
+public func originalEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
+    let edid = try supportedEDID(snapshot)
+    guard snapshot.virtualMode == false else { throw PeakError("仮想 EDID が有効です。復旧状態を確認してください") }
     return edid
 }
 
 func uniqueDisplay(_ identity: DisplayIdentity, in displays: [DisplaySnapshot]) throws -> DisplaySnapshot {
     let matches = displays.filter { $0.identity.device == identity.device }
     guard !identity.device.isEmpty, !identity.connection.isEmpty, matches.count == 1,
-          let match = matches.first, match.identity == identity else {
+          let match = matches.first, match.identity == identity, match.issue == nil else {
         throw PeakError("対象の個体と接続を一意に照合できません")
     }
     return match
 }
 
-public enum SessionEvent { case sleep, wake, connectionChanged }
+public enum SessionEvent {
+    case sleep, wake, connectionChanged(displayID: UInt32?)
+
+    func affectsConnection(_ target: UInt32?) -> Bool {
+        guard case .connectionChanged(let id) = self else { return false }
+        guard let id, id != 0, let target, target != 0 else { return true }
+        return id == target
+    }
+}
+
+public struct ConfirmationChallenge: Codable, Equatable {
+    public let generation: UUID
+    public let code: String
+}
 
 public struct SessionStatus: Codable {
     public enum Phase: String, Codable { case starting, confirm, active, sleeping, restored, unchanged, failed }
     public let phase: Phase
     public let message: String
     public let deadline: TimeInterval?
+    public var confirmation: ConfirmationChallenge? = nil
 }
 
 public final class DisplaySession {
@@ -61,13 +91,15 @@ public final class DisplaySession {
     private let now: () -> TimeInterval
     private let pause: () -> Void
     private let keepRunning: () -> Bool
+    private let connectionInterrupted: () -> Bool
     private var lease: ExclusiveLock?
     private var baseline: DisplaySnapshot?
     private var replacement: Data?
     private var deadline: TimeInterval?
     private var wakeAt: TimeInterval?
     private var reapplicationUsed = false
-    private var sleeping = false
+    private var lastConfirmationCode: String?
+    private var connectionLost = false
     private var observedICC: String?
     private var observedMode: String?
     private var summary = ""
@@ -76,7 +108,7 @@ public final class DisplaySession {
 
     init(backend: DisplayBackend, store: RecoveryStore, request: ApplyRequest, boot: String,
          token: UUID = UUID(), now: @escaping () -> TimeInterval, pause: @escaping () -> Void,
-         keepRunning: @escaping () -> Bool = { true }) {
+         keepRunning: @escaping () -> Bool = { true }, connectionInterrupted: @escaping () -> Bool = { false }) {
         self.backend = backend
         self.store = store
         self.request = request
@@ -85,6 +117,7 @@ public final class DisplaySession {
         self.now = now
         self.pause = pause
         self.keepRunning = keepRunning
+        self.connectionInterrupted = connectionInterrupted
     }
 
     func start() throws {
@@ -97,22 +130,31 @@ public final class DisplaySession {
         let edid = try originalEDID(snapshot)
         guard digest(edid.data) == request.originalHash else { throw PeakError("選択後に元 EDID が変化しました") }
         let preview = try edid.preview(request.nits)
+        let backup = try store.backup(snapshot)
         guard preview.data != edid.data else {
             status = SessionStatus(phase: .unchanged, message: "同じ輝度コードです", deadline: nil)
             return
         }
-        let backup = try store.backup(snapshot)
         baseline = snapshot
         observedICC = snapshot.icc
         observedMode = snapshot.displayMode
         replacement = preview.data
         summary = String(format: "%.2f nits（コード %d）", preview.encoded, preview.code)
             + "\nバックアップ \(backup.path)\nFinder で開くには open \(shellQuote(store.backups.path))"
+        if request.mode == .persistent { summary += "\nスリープ復帰時の自動再適用はセッション中に一度までです" }
         try apply()
     }
 
     private func current() throws -> DisplaySnapshot {
-        try uniqueDisplay(request.identity, in: backend.displays())
+        let displays = try backend.displays()
+        if baseline != nil, displays.contains(where: {
+            $0.identity.device == request.identity.device && !$0.identity.connection.isEmpty
+                && $0.identity.connection != request.identity.connection
+        }) {
+            connectionLost = true
+        }
+        guard !connectionLost else { throw PeakError("対象の接続が変化しました。\n" + manualRecovery) }
+        return try uniqueDisplay(request.identity, in: displays)
     }
 
     private func apply() throws {
@@ -123,15 +165,20 @@ public final class DisplaySession {
         }
         var record = RecoveryRecord(token: token, boot: boot, identity: request.identity,
                                     original: digest(baseline.registryEDID), replacement: digest(replacement),
-                                    icc: snapshot.icc, displayMode: snapshot.displayMode)
+                                    icc: snapshot.icc, displayMode: snapshot.displayMode, displayID: snapshot.displayID)
         try store.save(record)
         deadline = now() + 15
-        guard keepRunning() else { throw PeakError("親プロセスが終了しました") }
-        try backend.setVirtualEDID(replacement, matching: snapshot)
+        try backend.setVirtualEDID(replacement, matching: snapshot) {
+            guard keepRunning(), let deadline, now() < deadline else {
+                throw PeakError("停止要求、親プロセスの終了、または画面の状態変化を検出しました。\n" + manualRecovery)
+            }
+        }
+        record.stage = .applied
+        try store.save(record)
         var stableReads = 0
         for _ in 0..<24 {
             guard keepRunning(), let deadline, now() < deadline else { break }
-            if let read = try? current(), read.virtualModeKnown, read.virtualMode,
+            if let read = try? current(), read.virtualMode == true,
                read.registryEDID == replacement, read.serviceEDID == replacement {
                 stableReads += 1
                 if stableReads == 2 {
@@ -139,8 +186,13 @@ public final class DisplaySession {
                     record.observedMode = read.displayMode
                     record.observedEDR = read.potentialEDR.isFinite ? read.potentialEDR : nil
                     try store.save(record)
+                    guard keepRunning(), now() < deadline else { break }
+                    var code: String
+                    repeat { code = String(Int.random(in: 10_000_000...99_999_999)) } while code == lastConfirmationCode
+                    lastConfirmationCode = code
                     status = SessionStatus(phase: .confirm, message: summary + "\n" + observe(read),
-                                           deadline: deadline)
+                                           deadline: deadline,
+                                           confirmation: ConfirmationChallenge(generation: UUID(), code: code))
                     return
                 }
             } else {
@@ -152,7 +204,7 @@ public final class DisplaySession {
     }
 
     private func observe(_ snapshot: DisplaySnapshot) -> String {
-        var message = "仮想モード \(snapshot.virtualMode ? "有効" : "解除済み")、"
+        var message = "仮想モード \(snapshot.virtualMode == true ? "有効" : "解除済み")、"
             + "表示モード \(snapshot.displayMode)、潜在 EDR \(snapshot.potentialEDR)"
         if snapshot.icc != observedICC { message += "。ICC が変化しました。ディスプレイ設定をご確認ください" }
         if snapshot.displayMode != observedMode { message += "。表示モードが変化しました" }
@@ -161,11 +213,12 @@ public final class DisplaySession {
         return message
     }
 
-    func confirm() throws {
+    func confirm(generation: UUID) throws {
         guard status.phase == .confirm, let deadline, now() < deadline else {
             throw PeakError("確認期限を過ぎたか、確認を受け付けていません")
         }
-        guard var record = try store.load(), record.token == token else {
+        guard status.confirmation?.generation == generation else { throw PeakError("現在の確認要求と一致しません") }
+        guard var record = try store.load(), record.token == token, record.stage == .awaitingConfirmation else {
             throw PeakError("確認時に復旧記録の所有を照合できません")
         }
         record.stage = .confirmed
@@ -176,41 +229,50 @@ public final class DisplaySession {
     }
 
     func tick(parentAlive: Bool, stopRequested: Bool, events: [SessionEvent] = []) throws {
+        if events.contains(where: { $0.affectsConnection(baseline?.displayID) }) {
+            connectionLost = true
+            throw PeakError("対象の接続が変化したか、通知元を照合できません。\n" + manualRecovery)
+        }
         if !parentAlive || stopRequested { try stop(); return }
         if let deadline, now() >= deadline {
             try stop()
-            throw PeakError("15 秒以内に確認されなかったため解除しました")
+            throw PeakError("15 秒以内に確認されませんでした。\n" + status.message)
         }
         for event in events {
             switch event {
             case .connectionChanged:
-                throw PeakError("接続構成が変わりました。再適用を停止します")
+                continue
             case .sleep:
+                guard status.phase != .sleeping else {
+                    throw PeakError("スリープ通知の順序を確認できません。\n" + manualRecovery)
+                }
                 guard status.phase == .active, request.mode == .persistent else {
                     try stop()
                     return
                 }
                 let read = try current()
-                guard read.virtualModeKnown, read.virtualMode, read.registryEDID == replacement,
+                guard read.virtualMode == true, read.registryEDID == replacement,
                       read.serviceEDID == replacement else {
-                    throw PeakError("スリープ前の変更を照合できません")
+                    throw PeakError("スリープ前の変更を照合できません。\n" + manualRecovery)
                 }
-                sleeping = true
                 wakeAt = nil
                 status = SessionStatus(phase: .sleeping, message: "スリープ復帰待ち", deadline: nil)
             case .wake:
-                guard sleeping else { throw PeakError("復帰前の接続状態を確認できません") }
+                guard status.phase == .sleeping, wakeAt == nil else {
+                    throw PeakError("復帰前の接続状態を確認できません。\n" + manualRecovery)
+                }
                 wakeAt = now() + 2
             }
         }
-        if sleeping {
+        if status.phase == .sleeping {
             guard let wakeAt, now() >= wakeAt else { return }
-            sleeping = false
             self.wakeAt = nil
-            let read = try current()
-            if read.virtualModeKnown, !read.virtualMode,
+            let read: DisplaySnapshot
+            do { read = try current() }
+            catch { throw PeakError("スリープ復帰後の対象を照合できません。\n" + manualRecovery) }
+            if read.virtualMode == false,
                read.registryEDID == baseline?.registryEDID, read.serviceEDID == baseline?.serviceEDID {
-                guard !reapplicationUsed else { throw PeakError("スリープ復帰時の再適用は一度までです") }
+                guard !reapplicationUsed else { throw PeakError("スリープ復帰時の再適用は一度までです。\n" + manualRecovery) }
                 reapplicationUsed = true
                 try apply()
                 return
@@ -219,11 +281,13 @@ public final class DisplaySession {
         }
         if status.phase == .active || status.phase == .confirm {
             let read = try current()
-            guard read.virtualModeKnown, read.virtualMode, read.registryEDID == replacement,
-                  read.serviceEDID == replacement else { throw PeakError("現在値が自分の適用値と一致しません") }
+            guard read.virtualMode == true, read.registryEDID == replacement,
+                  read.serviceEDID == replacement else {
+                throw PeakError("現在値が自分の適用値と一致しません。\n" + manualRecovery)
+            }
             if read.icc != observedICC || read.displayMode != observedMode {
                 status = SessionStatus(phase: status.phase, message: summary + "\n" + observe(read),
-                                       deadline: status.deadline)
+                                       deadline: status.deadline, confirmation: status.confirmation)
             }
         }
     }
@@ -232,72 +296,93 @@ public final class DisplaySession {
         stopAttempted = true
         let result: String
         if lease != nil, try store.load()?.token == token {
-            result = try Self.restore(backend, store: store, boot: boot, pause: pause)
+            result = try Self.restore(backend, store: store, boot: boot, pause: pause,
+                                      connectionInterrupted: { self.connectionLost || self.connectionInterrupted() })
         } else {
             result = "変更はありません"
         }
         status = SessionStatus(phase: .restored, message: result, deadline: nil)
     }
 
-    static func recover(backend: DisplayBackend, store: RecoveryStore, boot: String) throws -> String {
+    static func recover(backend: DisplayBackend, store: RecoveryStore, boot: String,
+                        ownedBy token: UUID?) throws -> String? {
         let lease = try store.lock()
         return try withExtendedLifetime(lease) {
-            try restore(backend, store: store, boot: boot) { Thread.sleep(forTimeInterval: 0.2) }
+            if let token, try store.load()?.token != token { return nil }
+            return try restore(backend, store: store, boot: boot) { Thread.sleep(forTimeInterval: 0.2) }
         }
     }
 
     static func restore(_ backend: DisplayBackend, store: RecoveryStore, boot: String,
-                        pause: () -> Void) throws -> String {
-        guard let record = try store.load() else { return "復旧対象はありません" }
+                        pause: () -> Void, connectionInterrupted: () -> Bool = { false }) throws -> String {
+        guard var record = try store.load() else { return "復旧対象はありません" }
+
         func readback() throws -> DisplaySnapshot {
-            let displays = try backend.displays()
-            let matches = displays.filter { $0.identity.device == record.identity.device }
-            guard matches.count == 1, let only = matches.first else {
-                throw PeakError("再起動前の対象を一意に確認できません")
+            let matches = try backend.displays().filter { $0.identity.device == record.identity.device }
+            guard matches.count == 1, let only = matches.first, only.issue == nil else {
+                throw PeakError("復旧対象の個体を一意に確認できません")
             }
             return only
         }
-        func matches(_ read: DisplaySnapshot, _ hash: String, virtual: Bool) -> Bool {
-            read.virtualModeKnown && read.virtualMode == virtual
-                && digest(read.registryEDID) == hash && digest(read.serviceEDID) == hash
+        func matches(_ read: DisplaySnapshot, _ hash: String) -> Bool {
+            digest(read.registryEDID) == hash && digest(read.serviceEDID) == hash
         }
-        // Let the two sources settle before accepting the original during rollback.
-        var originalReads = 0
-        for attempt in 0..<15 {
-            let read = try? readback()
-            if let read, matches(read, record.original, virtual: false) {
-                originalReads += 1
-            } else {
-                originalReads = 0
-            }
-            if let read {
-                if originalReads >= 2 {
-                    try store.clear()
-                    var message = "両経路で元 EDID を確認しました。表示モード \(read.displayMode)、潜在 EDR \(read.potentialEDR)"
-                    if read.icc != record.icc { message += "。ICC が変化しています" }
-                    if read.displayMode != record.displayMode { message += "。表示モードが変化しています" }
-                    return message
-                }
-                if record.boot == boot, read.identity == record.identity,
-                   matches(read, record.replacement, virtual: true) {
-                    try backend.setVirtualEDID(nil, matching: read)
-                    for _ in 0..<24 {
-                        if let restored = try? readback(), restored.identity == record.identity,
-                           matches(restored, record.original, virtual: false) {
-                            try store.clear()
-                            var message = "両経路で元 EDID を確認しました。表示モード \(restored.displayMode)、潜在 EDR \(restored.potentialEDR)"
-                            if read.icc != restored.icc || restored.icc != record.icc { message += "。ICC が変化しています" }
-                            if restored.displayMode != record.displayMode { message += "。表示モードが変化しています" }
-                            return message
-                        }
-                        pause()
+        func recordInterruption() throws {
+            guard record.connectionInterrupted != true else { return }
+            record.connectionInterrupted = true
+            try store.save(record)
+        }
+        let failure = "対象または変更の所有を確認できないため復旧を保留しました。復旧記録を保持しています。\n" + manualRecovery
+        if connectionInterrupted() { try recordInterruption() }
+        var releaseAttempted = false
+        var previousOriginal: (identity: DisplayIdentity, mode: Bool?)?
+        var iccChanged = false
+        // Require two consecutive original reads on the same connection, including after a cable reconnect.
+        for _ in 0..<24 {
+            if let read = try? readback() {
+                if read.identity != record.identity || connectionInterrupted() { try recordInterruption() }
+                iccChanged = iccChanged || read.icc != record.icc
+                // An obsolete connection's record may be retired without asserting the new mode is disabled.
+                let newConnection = record.displayID != nil && read.identity != record.identity
+                let originalVerified = matches(read, record.original)
+                    && (read.virtualMode == false || (newConnection && read.virtualMode == nil))
+                if originalVerified {
+                    if previousOriginal?.identity == read.identity, previousOriginal?.mode == read.virtualMode {
+                        try store.clear()
+                        var message = read.virtualMode == false
+                            ? "両経路で元 EDID と仮想モードの解除を確認しました。"
+                            : "再接続後に両経路で元 EDID を確認し、旧接続の復旧記録を消去しました。仮想モードは不明です。"
+                        message += "表示モード \(read.displayMode)、潜在 EDR \(read.potentialEDR)"
+                        if iccChanged { message += "。ICC が変化しています" }
+                        if read.displayMode != record.displayMode { message += "。表示モードが変化しています" }
+                        return message
                     }
-                    throw PeakError("解除後の二経路照合に失敗しました。復旧記録を保持しています")
+                    previousOriginal = (read.identity, read.virtualMode)
+                } else {
+                    previousOriginal = nil
+                    if !releaseAttempted, record.boot == boot, record.connectionInterrupted != true,
+                       record.stage.setterSucceeded, read.identity == record.identity,
+                       read.virtualMode == true, matches(read, record.replacement) {
+                        do {
+                            try backend.setVirtualEDID(nil, matching: read) {
+                                if connectionInterrupted() {
+                                    try recordInterruption()
+                                    throw PeakError("解除直前に接続変更を検出しました")
+                                }
+                            }
+                        } catch {
+                            throw PeakError("\(error.localizedDescription)\n" + failure)
+                        }
+                        releaseAttempted = true
+                    }
                 }
+            } else {
+                previousOriginal = nil
             }
-            if attempt < 14 { pause() }
+            pause()
         }
-        throw PeakError("対象または変更の所有を確認できないため復旧を保留しました。ケーブルの再接続後に recover を実行してください")
+        if connectionInterrupted() { try recordInterruption() }
+        throw PeakError(failure)
     }
 }
 

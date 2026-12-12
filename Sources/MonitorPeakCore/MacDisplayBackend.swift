@@ -9,25 +9,19 @@ public final class MacDisplayBackend: DisplayBackend {
     private typealias SetMode = @convention(c) (CFTypeRef, UInt32, CFData?) -> IOReturn
 
     private let library: UnsafeMutableRawPointer
-    private let create: Create
-    private let copy: Copy
-    private let set: SetMode
+    private let create: Create?
+    private let copy: Copy?
+    private let set: SetMode?
 
     public init() throws {
         #if arch(arm64)
         guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LOCAL | RTLD_NOW) else {
             throw PeakError("IOKit を読み込めません")
         }
-        guard let createSymbol = dlsym(handle, "IOAVServiceCreateWithService"),
-              let copySymbol = dlsym(handle, "IOAVServiceCopyEDID"),
-              let setSymbol = dlsym(handle, "IOAVServiceSetVirtualEDIDMode") else {
-            dlclose(handle)
-            throw PeakError("必要な非公開 IOKit シンボルがありません")
-        }
         library = handle
-        create = unsafeBitCast(createSymbol, to: Create.self)
-        copy = unsafeBitCast(copySymbol, to: Copy.self)
-        set = unsafeBitCast(setSymbol, to: SetMode.self)
+        create = dlsym(handle, "IOAVServiceCreateWithService").map { unsafeBitCast($0, to: Create.self) }
+        copy = dlsym(handle, "IOAVServiceCopyEDID").map { unsafeBitCast($0, to: Copy.self) }
+        set = dlsym(handle, "IOAVServiceSetVirtualEDIDMode").map { unsafeBitCast($0, to: SetMode.self) }
         #else
         throw PeakError("Apple Silicon ネイティブ実行が必要です")
         #endif
@@ -59,16 +53,17 @@ public final class MacDisplayBackend: DisplayBackend {
 
     private struct RegistryRead {
         let edid: Data
-        let mode: Bool?
+        let mode: VirtualModeReading
         let path: String
         let eotf: Int?
+        let registryID: UInt64?
     }
 
     private struct AVRead {
         let service: CFTypeRef
         let registryID: UInt64
         let edid: Data
-        let mode: Bool?
+        let mode: VirtualModeReading
         let path: String
     }
 
@@ -82,9 +77,18 @@ public final class MacDisplayBackend: DisplayBackend {
         return String(cString: buffer)
     }
 
-    private func virtualMode(_ node: io_registry_entry_t) -> Bool? {
-        guard let value = property(node, "VirtualEDIDMode") as? NSNumber, [0, 1].contains(value.doubleValue) else { return nil }
-        return value.intValue == 1
+    private func virtualMode(_ node: io_registry_entry_t) -> VirtualModeReading {
+        guard let value = property(node, "VirtualEDIDMode") else { return .missing }
+        let typeID = CFGetTypeID(value)
+        let type = (CFCopyTypeIDDescription(typeID) as String?) ?? "CFType \(typeID)"
+        guard typeID == CFNumberGetTypeID(), let number = value as? NSNumber,
+              [0, 1].contains(number.doubleValue) else { return .invalid(type: type) }
+        return .value(number.doubleValue == 1, type: type)
+    }
+
+    private func registryEntryID(_ node: io_registry_entry_t) -> UInt64? {
+        var id: UInt64 = 0
+        return IORegistryEntryGetRegistryEntryID(node, &id) == KERN_SUCCESS && id != 0 ? id : nil
     }
 
     private func registryReads() throws -> [RegistryRead] {
@@ -101,12 +105,12 @@ public final class MacDisplayBackend: DisplayBackend {
                   let path = registryPath(node) else { continue }
             let link = property(node, "LinkDescription") as? [String: Any]
             result.append(RegistryRead(edid: edid, mode: virtualMode(node), path: path,
-                                       eotf: (link?["EOTF"] as? NSNumber)?.intValue))
+                                       eotf: (link?["EOTF"] as? NSNumber)?.intValue, registryID: registryEntryID(node)))
         }
         return result
     }
 
-    private func avReads() throws -> [AVRead] {
+    private func avReads() throws -> (reads: [AVRead], unreadable: [String]) {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"),
                                            &iterator) == KERN_SUCCESS else {
@@ -114,64 +118,111 @@ public final class MacDisplayBackend: DisplayBackend {
         }
         defer { IOObjectRelease(iterator) }
         var result: [AVRead] = []
+        var unreadable: [String] = []
         while case let node = IOIteratorNext(iterator), node != 0 {
             defer { IOObjectRelease(node) }
-            guard property(node, "Location") as? String == "External",
-                  let path = registryPath(node),
-                  let service = create(kCFAllocatorDefault, node)?.takeRetainedValue() else { continue }
-            var registryID: UInt64 = 0
-            guard IORegistryEntryGetRegistryEntryID(node, &registryID) == KERN_SUCCESS, registryID != 0 else { continue }
+            guard property(node, "Location") as? String == "External" else { continue }
+            let mode = virtualMode(node)
+            guard let create, let copy, let path = registryPath(node), let id = registryEntryID(node),
+                  let service = create(kCFAllocatorDefault, node)?.takeRetainedValue() else {
+                unreadable.append("未照合の DCPAVServiceProxy の VirtualEDIDMode \(mode.description)、AV サービス取得不可")
+                continue
+            }
             var data: Unmanaged<CFData>?
             let code = copy(service, &data)
             let read = data?.takeRetainedValue()
-            guard code == KERN_SUCCESS, let read else { continue }
-            result.append(AVRead(service: service, registryID: registryID, edid: read as Data,
-                                 mode: virtualMode(node), path: path))
+            guard code == KERN_SUCCESS, let read else {
+                unreadable.append("未照合の DCPAVServiceProxy の VirtualEDIDMode \(mode.description)、EDID 取得不可 (IOReturn \(code))")
+                continue
+            }
+            result.append(AVRead(service: service, registryID: id, edid: read as Data, mode: mode, path: path))
         }
-        return result
+        return (result, unreadable)
     }
 
-    private func candidates() throws -> [(DisplaySnapshot, CFTypeRef)] {
+    private func candidates() throws -> [(snapshot: DisplaySnapshot, service: CFTypeRef?)] {
+        // Query into a fixed-size buffer and fail closed if the list might have been truncated.
+        var ids = [CGDirectDisplayID](repeating: 0, count: 64)
         var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success else {
-            throw PeakError("画面を列挙できません")
-        }
-        guard count > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else {
-            throw PeakError("画面一覧が変化しました")
-        }
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,
+              count < ids.count else { throw PeakError("画面一覧を完全に列挙できません") }
         let displays = ids.prefix(Int(count))
-        let av = try avReads()
-        let registry = try registryReads()
+        let external = displays.filter { CGDisplayIsBuiltin($0) == 0 }
+        guard !external.isEmpty else { return [] }
+        let avResult = Result { try avReads() }
+        let registryResult = Result { try registryReads() }
+        let av = try? avResult.get()
+        let registry = (try? registryResult.get()) ?? []
         let screens = NSScreen.screens
-        return displays.compactMap { id -> (DisplaySnapshot, CFTypeRef)? in
-            guard CGDisplayIsBuiltin(id) == 0, CGDisplayIsInMirrorSet(id) == 0, CGDisplayIsActive(id) != 0 else { return nil }
+        return external.map { id in
             let device = Device(display: id)
-            guard device.valid, displays.filter({ Device(display: $0) == device }).count == 1 else { return nil }
-            let possibleAV = av.filter { Device(edid: $0.edid) == device }
-            let possibleRegistry = registry.filter { Device(edid: $0.edid) == device }
-            guard possibleAV.count == 1, let service = possibleAV.first, possibleRegistry.count == 1,
-                  let io = possibleRegistry.first,
-                  let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
-                  let displayUUID = CFUUIDCreateString(kCFAllocatorDefault, uuid) as String?,
-                  let screen = screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }),
-                  let mode = CGDisplayCopyDisplayMode(id) else { return nil }
-
-            // Distinct CoreGraphics, AV and registry identities must all stay unique.
             let individual = "\(device.vendor):\(device.product):\(device.serial)"
-            let connection = "\(displayUUID)|\(service.registryID)|\(service.path)|\(io.path)"
-            let modeValues = Set([service.mode, io.mode].compactMap { $0 })
-            let potential = screen.maximumPotentialExtendedDynamicRangeColorComponentValue
-            let icc = Self.observeICC(id, uuid: uuid)
-            let eotf = io.eotf ?? Self.savedEOTF(displayUUID)
+            let deviceID = device.valid ? digest(Data(individual.utf8)) : ""
+            let possibleAV = av?.reads.filter { Device(edid: $0.edid) == device } ?? []
+            let possibleRegistry = registry.filter { Device(edid: $0.edid) == device }
+            let service = possibleAV.count == 1 ? possibleAV.first : nil
+            let io = possibleRegistry.count == 1 ? possibleRegistry.first : nil
+            let graphicsMatches = displays.filter { Device(display: $0) == device }.count
+            let screen = screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+            }
+            let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue()
+            let displayUUID = uuid.map { CFUUIDCreateString(kCFAllocatorDefault, $0) as String? } ?? nil
+            let mode = CGDisplayCopyDisplayMode(id)
+            let potential = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 0
+            let linkEOTF = io?.eotf
+            let saved = linkEOTF == nil ? displayUUID.flatMap(Self.savedEOTF) : nil
+            let eotf = linkEOTF ?? saved
+            let hdr: HDRState = eotf == 2 && potential > 1 ? .enabled : (eotf == 0 ? .off : .unknown)
+            let hdrSource = linkEOTF != nil ? "IORegistry LinkDescription" :
+                (saved != nil ? "WindowServer の保存設定" : "取得不可")
+            var diagnostics = [
+                "個体の照合候補 CoreGraphics \(graphicsMatches)、IORegistry \(possibleRegistry.count)、AV \(possibleAV.count)",
+                "HDR 情報源 \(hdrSource)、EOTF \(eotf.map(String.init) ?? "不明")",
+                "変更用 SPI シンボル \(set == nil ? "なし" : "あり")"
+            ]
+            diagnostics += possibleRegistry.enumerated().map { index, read in
+                "IORegistry #\(index + 1) の VirtualEDIDMode \(read.mode.description)"
+            }
+            diagnostics += possibleAV.enumerated().map { index, read in
+                "DCPAVServiceProxy #\(index + 1) の VirtualEDIDMode \(read.mode.description)"
+            }
+            if let av { diagnostics += av.unreadable }
+            if case .failure(let error) = avResult { diagnostics.append(error.localizedDescription) }
+            if case .failure(let error) = registryResult { diagnostics.append(error.localizedDescription) }
+            if let io, let service {
+                diagnostics.append("二経路の EDID \(io.edid == service.edid ? "一致" : "不一致")")
+            } else {
+                diagnostics.append("二経路の EDID を照合できません")
+            }
+
+            let issue: String?
+            if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsActive(id) == 0 {
+                issue = "ミラーリング中または非アクティブの画面です"
+            } else if !device.valid || graphicsMatches != 1 {
+                issue = "外付けディスプレイの個体を一意に照合できません"
+            } else if service == nil || io?.registryID == nil || displayUUID == nil || screen == nil || mode == nil {
+                issue = "個体・接続と二経路の EDID を一意に照合できません"
+            } else {
+                issue = nil
+            }
+            let connection: String
+            if let displayUUID, let service, let io, let registryID = io.registryID, issue == nil {
+                connection = digest(Data("\(id)|\(displayUUID)|\(service.registryID)|\(service.path)|\(registryID)|\(io.path)".utf8))
+            } else {
+                connection = ""
+            }
+            let readings = [io?.mode, service?.mode].compactMap { $0 }
             let snapshot = DisplaySnapshot(
-                identity: DisplayIdentity(device: digest(Data(individual.utf8)), connection: digest(Data(connection.utf8))),
-                model: screen.localizedName, registryEDID: io.edid, serviceEDID: service.edid,
-                virtualMode: modeValues == [true], hdrEnabled: eotf == 2 && potential > 1,
-                icc: icc, displayMode: "\(mode.pixelWidth)×\(mode.pixelHeight) @ \(mode.refreshRate) Hz",
-                potentialEDR: potential, virtualModeKnown: modeValues.count == 1)
-            return (snapshot, service.service)
+                identity: DisplayIdentity(device: deviceID, connection: connection),
+                model: screen?.localizedName ?? "外付けディスプレイ",
+                registryEDID: io?.edid ?? Data(), serviceEDID: service?.edid ?? Data(),
+                virtualMode: VirtualModeReading.agreement(readings), hdr: hdr,
+                icc: issue == nil ? uuid.flatMap { Self.observeICC(id, uuid: $0) } : nil,
+                displayMode: mode.map { "\($0.pixelWidth)×\($0.pixelHeight) @ \($0.refreshRate) Hz" } ?? "不明",
+                potentialEDR: potential, displayID: id, issue: issue, canSetVirtualEDID: set != nil,
+                diagnostics: diagnostics)
+            return (snapshot, service?.service)
         }
     }
 
@@ -214,11 +265,13 @@ public final class MacDisplayBackend: DisplayBackend {
 
     public func displays() throws -> [DisplaySnapshot] { try candidates().map(\.0) }
 
-    public func setVirtualEDID(_ edid: Data?, matching snapshot: DisplaySnapshot) throws {
+    public func setVirtualEDID(_ edid: Data?, matching snapshot: DisplaySnapshot,
+                               authorize: () throws -> Void) throws {
+        guard let set else { throw PeakError("変更用の非公開 IOKit シンボルがありません") }
         let values = try candidates()
         let match = try uniqueDisplay(snapshot.identity, in: values.map(\.0))
         guard let service = values.first(where: { $0.0.identity == match.identity })?.1,
-              match.virtualModeKnown, match.virtualMode == snapshot.virtualMode,
+              let mode = match.virtualMode, mode == snapshot.virtualMode,
               match.registryEDID == snapshot.registryEDID, match.serviceEDID == snapshot.serviceEDID else {
             throw PeakError("IOKit 呼び出し直前に対象が変化しました")
         }
@@ -229,8 +282,9 @@ public final class MacDisplayBackend: DisplayBackend {
                 throw PeakError("許可されていない EDID 差分です")
             }
         } else {
-            guard match.virtualMode else { throw PeakError("解除できる仮想モードがありません") }
+            guard mode else { throw PeakError("解除できる仮想モードがありません") }
         }
+        try authorize()
         let result = set(service, edid == nil ? 0 : 1, edid.map { $0 as CFData })
         guard result == KERN_SUCCESS else { throw PeakError("仮想 EDID の変更に失敗しました (IOReturn \(result))") }
     }
