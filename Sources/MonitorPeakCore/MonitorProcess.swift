@@ -202,6 +202,14 @@ public final class MonitorProcess {
 
     // Called by both executables before constructing any UI or live backend.
     public static func runWorker(arguments: [String]) -> Int32? {
+        if arguments.first == "--monitor-edr" {
+            signal(SIGTERM, SIG_DFL)
+            guard arguments.count == 2,
+                  let screen = try? selectDisplay(arguments[1], in: MacDisplayBackend().displays()),
+                  screen.issue == nil, screen.registryEDID == screen.serviceEDID else { return 1 }
+            print(digest(screen.registryEDID), screen.potentialEDR)
+            return 0
+        }
         guard arguments.first == "--monitor-worker" else { return nil }
         guard arguments.count == 3 || arguments.count == 5,
               let token = UUID(uuidString: arguments[1]), let parent = Int32(arguments[2]),

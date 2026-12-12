@@ -266,7 +266,7 @@ private func run(_ arguments: [String]) throws -> Int32 {
             }
             var challenge: ConfirmationChallenge?
             if let state = try child.state() {
-                if state.message != previous { print(state.message); fflush(stdout); previous = state.message }
+                if state.phase != .failed, state.message != previous { print(state.message); fflush(stdout); previous = state.message }
                 switch state.phase {
                 case .confirm:
                     guard let current = state.confirmation else { throw PeakError("確認要求を取得できません") }

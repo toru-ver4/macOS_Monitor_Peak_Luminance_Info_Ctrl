@@ -12,7 +12,7 @@ final class PeakModel: ObservableObject {
     @Published var notice = ""
     @Published var status: SessionStatus?
     @Published var active = false
-    @Published var originalCode: UInt8?
+    @Published private var activeBaseline: EDID?
     @Published var backupReady = false
     private var worker: MonitorProcess?
     private var timer: Timer?
@@ -42,6 +42,7 @@ final class PeakModel: ObservableObject {
     var screen: DisplaySnapshot? { screens.first { $0.selectionID == selected } }
 
     var original: EDID? {
+        if let activeBaseline { return activeBaseline }
         guard let screen else { return nil }
         return try? originalEDID(screen)
     }
@@ -85,7 +86,6 @@ final class PeakModel: ObservableObject {
 
     func choose(_ id: String) {
         selected = id
-        originalCode = nil
         backupReady = false
         if let screen {
             do { _ = try originalEDID(screen) }
@@ -164,7 +164,7 @@ final class PeakModel: ObservableObject {
             }
             worker = try MonitorProcess(environment: environment,
                                         request: ApplyRequest(snapshot: screen, nits: value, mode: mode))
-            originalCode = original.maximumCode
+            activeBaseline = original
             active = true
             status = nil
             notice = "監視プロセスを起動中です"
@@ -191,7 +191,7 @@ final class PeakModel: ObservableObject {
         worker = nil
         active = false
         status = nil
-        originalCode = nil
+        activeBaseline = nil
         load(updateNotice: false)
     }
 
@@ -266,7 +266,7 @@ struct PeakWindow: View {
             }
             if let screen = model.screen, let current = try? EDID(screen.registryEDID) {
                 HStack {
-                    value("適用前のピーク", code: model.originalCode ?? model.original?.maximumCode)
+                    value("適用前のピーク", code: model.original?.maximumCode)
                     Spacer()
                     value("現在のピーク", code: current.maximumCode)
                 }

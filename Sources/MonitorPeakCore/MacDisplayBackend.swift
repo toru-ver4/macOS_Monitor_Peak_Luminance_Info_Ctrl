@@ -265,6 +265,33 @@ public final class MacDisplayBackend: DisplayBackend {
 
     public func displays() throws -> [DisplaySnapshot] { try candidates().map(\.0) }
 
+    // NSScreen in the long-lived worker can retain pre-override headroom.
+    // Use a fresh process only at transitions, never for the polling loop.
+    public func samplePotentialEDR(for display: DisplaySnapshot) -> Double? {
+        guard let executable = Bundle.main.executableURL else { return nil }
+        let probe = Process()
+        let output = Pipe()
+        let done = DispatchSemaphore(value: 0)
+        probe.executableURL = executable
+        probe.arguments = ["--monitor-edr", display.selectionID]
+        probe.standardInput = FileHandle.nullDevice
+        probe.standardOutput = output
+        probe.standardError = FileHandle.nullDevice
+        probe.terminationHandler = { _ in done.signal() }
+        do { try probe.run() } catch { return nil }
+        guard done.wait(timeout: .now() + 1.5) == .success else {
+            if probe.isRunning { probe.terminate() }
+            return nil
+        }
+        guard probe.terminationStatus == 0,
+              let data = try? output.fileHandleForReading.read(upToCount: 128),
+              let line = String(data: data, encoding: .utf8),
+              case let fields = line.split(whereSeparator: \.isWhitespace), fields.count == 2,
+              fields[0] == digest(display.registryEDID), let result = Double(fields[1]),
+              result.isFinite, result > 0 else { return nil }
+        return result
+    }
+
     public func setVirtualEDID(_ edid: Data?, matching snapshot: DisplaySnapshot,
                                authorize: () throws -> Void) throws {
         guard let set else { throw PeakError("変更用の非公開 IOKit シンボルがありません") }

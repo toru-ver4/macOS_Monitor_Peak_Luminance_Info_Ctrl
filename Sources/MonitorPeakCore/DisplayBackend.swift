@@ -105,9 +105,16 @@ public struct DisplaySnapshot: Sendable {
 
 public protocol DisplayBackend: AnyObject {
     func displays() throws -> [DisplaySnapshot]
+    func samplePotentialEDR(for display: DisplaySnapshot) -> Double?
     // Revalidate identity and both reads, then check authorization immediately before writing.
     func setVirtualEDID(_ edid: Data?, matching snapshot: DisplaySnapshot,
                         authorize: () throws -> Void) throws
+}
+
+public extension DisplayBackend {
+    func samplePotentialEDR(for display: DisplaySnapshot) -> Double? {
+        display.potentialEDR.isFinite ? display.potentialEDR : nil
+    }
 }
 
 public extension DisplaySnapshot {

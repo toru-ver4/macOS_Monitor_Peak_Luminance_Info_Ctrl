@@ -17,6 +17,8 @@ private final class MockDisplay: DisplayBackend {
     var calls: [Data?] = []
     var reads = 0
     var beforeRead: ((Int) -> Void)?
+    var edrSample: Double? = 3
+    func samplePotentialEDR(for display: DisplaySnapshot) -> Double? { edrSample }
     var beforeWrite: (() -> Void)?
 
     var snapshot: DisplaySnapshot {
@@ -91,6 +93,29 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(mock.calls.count, 2)
         XCTAssertNil(mock.calls.last!)
         XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
+    func testTransitionEDRComesFromFreshRead() throws {
+        mock.reportedMode = .missing
+        mock.edrSample = 4
+        let worker = session()
+        try worker.start()
+        XCTAssertEqual(try store.load()?.observedEDR, 4)
+        XCTAssertTrue(worker.status.message.contains("潜在 EDR 4.0"))
+        mock.edrSample = 9.934863
+        try worker.stop()
+        XCTAssertTrue(worker.status.message.contains("潜在 EDR 9.934863"))
+    }
+
+    func testUnavailableEDRDoesNotReportStaleValueOrPreventRollback() throws {
+        mock.edrSample = nil
+        let worker = session()
+        try worker.start()
+        XCTAssertNil(try store.load()?.observedEDR)
+        XCTAssertTrue(worker.status.message.contains("潜在 EDR 取得不可"))
+        try worker.stop()
+        XCTAssertTrue(worker.status.message.contains("潜在 EDR 取得不可"))
+        XCTAssertNil(mock.override)
     }
 
     func testMissingModeAllowsPreviewApplyConfirmationAndStop() throws {

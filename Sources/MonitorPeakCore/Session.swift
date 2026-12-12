@@ -191,13 +191,13 @@ public final class DisplaySession {
                 if stableReads == 2 {
                     record.stage = .awaitingConfirmation
                     record.observedMode = read.displayMode
-                    record.observedEDR = read.potentialEDR.isFinite ? read.potentialEDR : nil
+                    record.observedEDR = backend.samplePotentialEDR(for: read)
                     try store.save(record)
                     guard keepRunning(), now() < deadline else { break }
                     var code: String
                     repeat { code = String(Int.random(in: 10_000_000...99_999_999)) } while code == lastConfirmationCode
                     lastConfirmationCode = code
-                    status = SessionStatus(phase: .confirm, message: summary + "\n" + observe(read),
+                    status = SessionStatus(phase: .confirm, message: summary + "\n" + observe(read, edr: record.observedEDR),
                                            deadline: deadline,
                                            confirmation: ConfirmationChallenge(generation: UUID(), code: code))
                     return
@@ -215,9 +215,9 @@ public final class DisplaySession {
             && read.registryEDID == replacement && read.serviceEDID == replacement
     }
 
-    private func observe(_ snapshot: DisplaySnapshot) -> String {
+    private func observe(_ snapshot: DisplaySnapshot, edr: Double?) -> String {
         var message = "仮想モード \(snapshot.virtualMode.description)、"
-            + "表示モード \(snapshot.displayMode)、潜在 EDR \(snapshot.potentialEDR)"
+            + "表示モード \(snapshot.displayMode)、潜在 EDR \(edr.map { String($0) } ?? "取得不可")"
         if snapshot.icc != observedICC { message += "。ICC が変化しました。ディスプレイ設定をご確認ください" }
         if snapshot.displayMode != observedMode { message += "。表示モードが変化しました" }
         observedICC = snapshot.icc
@@ -296,7 +296,7 @@ public final class DisplaySession {
                 throw PeakError("現在値が自分の適用値と一致しません。\n" + manualRecovery)
             }
             if read.icc != observedICC || read.displayMode != observedMode {
-                status = SessionStatus(phase: status.phase, message: summary + "\n" + observe(read),
+                status = SessionStatus(phase: status.phase, message: summary + "\n" + observe(read, edr: backend.samplePotentialEDR(for: read)),
                                        deadline: status.deadline, confirmation: status.confirmation)
             }
         }
@@ -363,7 +363,8 @@ public final class DisplaySession {
                         var message = read.virtualMode == .disabled
                             ? "両経路で元 EDID と仮想モードの解除を確認しました。"
                             : "両経路で適用前の EDID を確認しました。仮想モードは不明です。"
-                        message += "表示モード \(read.displayMode)、潜在 EDR \(read.potentialEDR)"
+                        let edr = backend.samplePotentialEDR(for: read)
+                        message += "表示モード \(read.displayMode)、潜在 EDR \(edr.map { String($0) } ?? "取得不可")"
                         if iccChanged { message += "。ICC が変化しています" }
                         if read.displayMode != record.displayMode { message += "。表示モードが変化しています" }
                         return message
