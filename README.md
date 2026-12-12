@@ -1,0 +1,2 @@
+# macOS_Monitor_Peak_Luminance_Info_Ctrl
+macOS で望まないトーンマッピングを避けるために、接続されているモニターのピーク輝度を偽装するツール
