@@ -1,8 +1,9 @@
 import Foundation
 
 public let startupWarning = """
-このツールは非公開 API を使用し、画面が映らなくなるおそれがあります。動作は無保証です。自己責任でご利用ください。異常時は再適用を停止して解除し、映像ケーブルを抜き挿ししてください。改善しなければモニターの電源入れ直しや Mac の再起動をお試しください。
-適用法令で認められる範囲で、作者は利用に伴う損害について責任を負いません。
+⚠ 画面が映らなくなる恐れがあります（非公開 API・無保証・自己責任）。
+他の EDID 変更ツールは終了してください。設定を上書き・解除する恐れがあります。
+映らないときは確認せず15秒待ち、戻らなければ映像ケーブルを抜き挿ししてください。
 """
 
 public let manualRecovery = """
@@ -20,6 +21,7 @@ public struct ApplyRequest: Codable {
     public let nits: Double
     public let mode: SessionMode
     public let displayID: UInt32?
+    let startedWithoutMode: Bool
 
     public init(snapshot: DisplaySnapshot, nits: Double, mode: SessionMode) {
         identity = snapshot.identity
@@ -27,13 +29,14 @@ public struct ApplyRequest: Codable {
         self.nits = nits
         self.mode = mode
         displayID = snapshot.displayID
+        startedWithoutMode = snapshot.virtualMode == .missing
     }
 }
 
 public func supportedEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
     if let issue = snapshot.issue { throw PeakError(issue) }
     guard snapshot.registryEDID == snapshot.serviceEDID else { throw PeakError("二経路の EDID が一致しません") }
-    guard snapshot.virtualMode != nil else { throw PeakError("仮想モードを照合できません") }
+    guard snapshot.virtualMode != .invalid else { throw PeakError("仮想モードの値が不正または矛盾しています") }
     let edid = try EDID(snapshot.registryEDID)
     switch snapshot.hdr {
     case .enabled: break
@@ -46,7 +49,7 @@ public func supportedEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
 
 public func originalEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
     let edid = try supportedEDID(snapshot)
-    guard snapshot.virtualMode == false else { throw PeakError("仮想 EDID が有効です。復旧状態を確認してください") }
+    guard snapshot.virtualMode != .enabled else { throw PeakError("仮想 EDID が有効です。復旧状態を確認してください") }
     return edid
 }
 
@@ -128,7 +131,10 @@ public final class DisplaySession {
         }
         let snapshot = try current()
         let edid = try originalEDID(snapshot)
-        guard digest(edid.data) == request.originalHash else { throw PeakError("選択後に元 EDID が変化しました") }
+        guard digest(edid.data) == request.originalHash,
+              (snapshot.virtualMode == .missing) == request.startedWithoutMode else {
+            throw PeakError("選択後に EDID または仮想モードが変化しました")
+        }
         let preview = try edid.preview(request.nits)
         let backup = try store.backup(snapshot)
         guard preview.data != edid.data else {
@@ -160,12 +166,14 @@ public final class DisplaySession {
     private func apply() throws {
         guard let baseline, let replacement else { throw PeakError("元 EDID がありません") }
         let snapshot = try current()
-        guard try originalEDID(snapshot).data == baseline.registryEDID else {
-            throw PeakError("適用直前に元 EDID が変化しました")
+        guard try originalEDID(snapshot).data == baseline.registryEDID,
+              snapshot.virtualMode == baseline.virtualMode else {
+            throw PeakError("適用直前に EDID または仮想モードが変化しました")
         }
         var record = RecoveryRecord(token: token, boot: boot, identity: request.identity,
                                     original: digest(baseline.registryEDID), replacement: digest(replacement),
-                                    icc: snapshot.icc, displayMode: snapshot.displayMode, displayID: snapshot.displayID)
+                                    icc: snapshot.icc, displayMode: snapshot.displayMode, displayID: snapshot.displayID,
+                                    startedWithoutMode: request.startedWithoutMode)
         try store.save(record)
         deadline = now() + 15
         try backend.setVirtualEDID(replacement, matching: snapshot) {
@@ -178,8 +186,7 @@ public final class DisplaySession {
         var stableReads = 0
         for _ in 0..<24 {
             guard keepRunning(), let deadline, now() < deadline else { break }
-            if let read = try? current(), read.virtualMode == true,
-               read.registryEDID == replacement, read.serviceEDID == replacement {
+            if let read = try? current(), matchesReplacement(read) {
                 stableReads += 1
                 if stableReads == 2 {
                     record.stage = .awaitingConfirmation
@@ -203,8 +210,13 @@ public final class DisplaySession {
         throw PeakError("適用後の二経路照合または確認期限に問題が発生しました")
     }
 
+    private func matchesReplacement(_ read: DisplaySnapshot) -> Bool {
+        read.virtualMode.matches(applied: true, allowMissing: request.startedWithoutMode)
+            && read.registryEDID == replacement && read.serviceEDID == replacement
+    }
+
     private func observe(_ snapshot: DisplaySnapshot) -> String {
-        var message = "仮想モード \(snapshot.virtualMode == true ? "有効" : "解除済み")、"
+        var message = "仮想モード \(snapshot.virtualMode.description)、"
             + "表示モード \(snapshot.displayMode)、潜在 EDR \(snapshot.potentialEDR)"
         if snapshot.icc != observedICC { message += "。ICC が変化しました。ディスプレイ設定をご確認ください" }
         if snapshot.displayMode != observedMode { message += "。表示モードが変化しました" }
@@ -251,8 +263,7 @@ public final class DisplaySession {
                     return
                 }
                 let read = try current()
-                guard read.virtualMode == true, read.registryEDID == replacement,
-                      read.serviceEDID == replacement else {
+                guard matchesReplacement(read) else {
                     throw PeakError("スリープ前の変更を照合できません。\n" + manualRecovery)
                 }
                 wakeAt = nil
@@ -270,7 +281,7 @@ public final class DisplaySession {
             let read: DisplaySnapshot
             do { read = try current() }
             catch { throw PeakError("スリープ復帰後の対象を照合できません。\n" + manualRecovery) }
-            if read.virtualMode == false,
+            if read.virtualMode.matches(applied: false, allowMissing: request.startedWithoutMode),
                read.registryEDID == baseline?.registryEDID, read.serviceEDID == baseline?.serviceEDID {
                 guard !reapplicationUsed else { throw PeakError("スリープ復帰時の再適用は一度までです。\n" + manualRecovery) }
                 reapplicationUsed = true
@@ -281,8 +292,7 @@ public final class DisplaySession {
         }
         if status.phase == .active || status.phase == .confirm {
             let read = try current()
-            guard read.virtualMode == true, read.registryEDID == replacement,
-                  read.serviceEDID == replacement else {
+            guard matchesReplacement(read) else {
                 throw PeakError("現在値が自分の適用値と一致しません。\n" + manualRecovery)
             }
             if read.icc != observedICC || read.displayMode != observedMode {
@@ -334,8 +344,9 @@ public final class DisplaySession {
         }
         let failure = "対象または変更の所有を確認できないため復旧を保留しました。復旧記録を保持しています。\n" + manualRecovery
         if connectionInterrupted() { try recordInterruption() }
+        let allowMissing = record.startedWithoutMode == true
         var releaseAttempted = false
-        var previousOriginal: (identity: DisplayIdentity, mode: Bool?)?
+        var previousOriginal: (identity: DisplayIdentity, mode: VirtualModeState)?
         var iccChanged = false
         // Require two consecutive original reads on the same connection, including after a cable reconnect.
         for _ in 0..<24 {
@@ -345,13 +356,13 @@ public final class DisplaySession {
                 // An obsolete connection's record may be retired without asserting the new mode is disabled.
                 let newConnection = record.displayID != nil && read.identity != record.identity
                 let originalVerified = matches(read, record.original)
-                    && (read.virtualMode == false || (newConnection && read.virtualMode == nil))
+                    && read.virtualMode.matches(applied: false, allowMissing: allowMissing || newConnection)
                 if originalVerified {
                     if previousOriginal?.identity == read.identity, previousOriginal?.mode == read.virtualMode {
                         try store.clear()
-                        var message = read.virtualMode == false
+                        var message = read.virtualMode == .disabled
                             ? "両経路で元 EDID と仮想モードの解除を確認しました。"
-                            : "再接続後に両経路で元 EDID を確認し、旧接続の復旧記録を消去しました。仮想モードは不明です。"
+                            : "両経路で適用前の EDID を確認しました。仮想モードは不明です。"
                         message += "表示モード \(read.displayMode)、潜在 EDR \(read.potentialEDR)"
                         if iccChanged { message += "。ICC が変化しています" }
                         if read.displayMode != record.displayMode { message += "。表示モードが変化しています" }
@@ -362,7 +373,8 @@ public final class DisplaySession {
                     previousOriginal = nil
                     if !releaseAttempted, record.boot == boot, record.connectionInterrupted != true,
                        record.stage.setterSucceeded, read.identity == record.identity,
-                       read.virtualMode == true, matches(read, record.replacement) {
+                       read.virtualMode.matches(applied: true, allowMissing: allowMissing),
+                       matches(read, record.replacement) {
                         do {
                             try backend.setVirtualEDID(nil, matching: read) {
                                 if connectionInterrupted() {

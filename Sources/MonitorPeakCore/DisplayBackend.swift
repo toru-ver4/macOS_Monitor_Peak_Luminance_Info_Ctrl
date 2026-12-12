@@ -9,6 +9,29 @@ public struct DisplayIdentity: Codable, Hashable, Sendable {
     }
 }
 
+public enum VirtualModeState: Sendable, Equatable {
+    case enabled, disabled, missing, invalid
+
+    public var description: String {
+        switch self {
+        case .enabled: return "有効"
+        case .disabled: return "無効"
+        case .missing: return "不明（EDID の一致で判定）"
+        case .invalid: return "判定不可（値が不正または矛盾）"
+        }
+    }
+
+    // Missing flags are usable only for sessions started without them.
+    func matches(applied: Bool, allowMissing: Bool) -> Bool {
+        switch self {
+        case .enabled: return applied
+        case .disabled: return !applied
+        case .missing: return allowMissing
+        case .invalid: return false
+        }
+    }
+}
+
 public enum VirtualModeReading: Sendable, Equatable {
     case missing
     case value(Bool, type: String)
@@ -22,16 +45,20 @@ public enum VirtualModeReading: Sendable, Equatable {
         }
     }
 
-    static func agreement(_ readings: [Self]) -> Bool? {
-        let values = readings.compactMap { reading -> Bool? in
-            if case .value(let enabled, _) = reading { return enabled }
-            return nil
+    static func agreement(_ readings: [Self]) -> VirtualModeState {
+        guard readings.count == 2 else { return .invalid }
+        var state = VirtualModeState.missing
+        for reading in readings {
+            switch reading {
+            case .missing: continue
+            case .invalid: return .invalid
+            case .value(let enabled, _):
+                let next: VirtualModeState = enabled ? .enabled : .disabled
+                guard state == .missing || state == next else { return .invalid }
+                state = next
+            }
         }
-        let invalid = readings.contains {
-            if case .invalid = $0 { return true }
-            return false
-        }
-        return !invalid && Set(values).count == 1 ? values.first : nil
+        return state
     }
 }
 
@@ -46,7 +73,7 @@ public struct DisplaySnapshot: Sendable {
     public let model: String
     public let registryEDID: Data
     public let serviceEDID: Data
-    public let virtualMode: Bool?
+    public let virtualMode: VirtualModeState
     public let hdr: HDRState
     public let icc: String?
     public let displayMode: String
@@ -57,7 +84,7 @@ public struct DisplaySnapshot: Sendable {
     public let diagnostics: [String]
 
     public init(identity: DisplayIdentity, model: String, registryEDID: Data, serviceEDID: Data,
-                virtualMode: Bool?, hdr: HDRState, icc: String?, displayMode: String, potentialEDR: Double,
+                virtualMode: VirtualModeState, hdr: HDRState, icc: String?, displayMode: String, potentialEDR: Double,
                 displayID: UInt32? = nil, issue: String? = nil, canSetVirtualEDID: Bool = true,
                 diagnostics: [String] = []) {
         self.identity = identity

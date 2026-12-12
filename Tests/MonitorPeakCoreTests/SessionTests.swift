@@ -11,7 +11,7 @@ private final class MockDisplay: DisplayBackend {
     var additional: [DisplaySnapshot] = []
     var absent = false
     var duplicate = false
-    var known = true
+    var reportedMode: VirtualModeState?
     var releaseFails = false
     var failAfterApply = false
     var calls: [Data?] = []
@@ -21,8 +21,9 @@ private final class MockDisplay: DisplayBackend {
 
     var snapshot: DisplaySnapshot {
         let current = override ?? original
+        let mode = reportedMode ?? (override == nil ? .disabled : .enabled)
         return DisplaySnapshot(identity: identity, model: "Synthetic", registryEDID: separateRegistry ?? current,
-                               serviceEDID: current, virtualMode: known ? override != nil : nil, hdr: hdr,
+                               serviceEDID: current, virtualMode: mode, hdr: hdr,
                                icc: icc, displayMode: "synthetic", potentialEDR: 3, displayID: 10)
     }
 
@@ -92,6 +93,28 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(try store.hasRecoveryRecord())
     }
 
+    func testMissingModeAllowsPreviewApplyConfirmationAndStop() throws {
+        mock.reportedMode = .missing
+        let original = try originalEDID(mock.snapshot)
+        XCTAssertEqual(original.data, mock.original)
+        let preview = try original.preview(400)
+        XCTAssertEqual(preview.code, 96)
+
+        let worker = session()
+        try worker.start()
+        XCTAssertEqual(worker.status.phase, .confirm)
+        XCTAssertEqual(mock.calls, [preview.data])
+        try confirm(worker)
+        try worker.tick(parentAlive: true, stopRequested: false)
+        XCTAssertEqual(worker.status.phase, .active)
+        try worker.tick(parentAlive: true, stopRequested: true)
+        XCTAssertEqual(worker.status.phase, .restored)
+        XCTAssertEqual(mock.calls, [preview.data, nil])
+        XCTAssertEqual(try originalEDID(mock.snapshot).data, mock.original)
+        XCTAssertFalse(worker.status.message.contains("仮想モードの解除を確認しました"))
+        XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
     func testWrongDisplayAndAmbiguityNeverWrite() throws {
         let wrong = session()
         mock.identity = DisplayIdentity(device: "device", connection: "another")
@@ -113,29 +136,45 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(mock.calls.isEmpty)
     }
 
-    func testUnknownModeAndHDROffNeverWrite() throws {
-        mock.known = false
-        XCTAssertThrowsError(try session().start())
-        mock.known = true
+    func testEnabledOrInvalidModeAndHDROffNeverWrite() throws {
+        for mode in [VirtualModeState.enabled, .invalid] {
+            mock.reportedMode = mode
+            XCTAssertThrowsError(try originalEDID(mock.snapshot))
+            XCTAssertThrowsError(try session().start())
+            XCTAssertTrue(mock.calls.isEmpty)
+        }
+        mock.reportedMode = nil
         mock.hdr = .off
         XCTAssertThrowsError(try session().start())
+        XCTAssertTrue(mock.calls.isEmpty)
+    }
+
+    func testDisabledAtSelectionThenMissingAtStartNeverWrites() throws {
+        let worker = session()
+        mock.reportedMode = .missing
+        XCTAssertThrowsError(try worker.start())
         XCTAssertTrue(mock.calls.isEmpty)
     }
 
     func testModeObservationsDistinguishMissingInvalidAndConflictingValues() {
         let off = VirtualModeReading.value(false, type: "CFNumber")
         let on = VirtualModeReading.value(true, type: "CFNumber")
-        XCTAssertNil(VirtualModeReading.agreement([.missing, .missing]))
-        XCTAssertNil(VirtualModeReading.agreement([off, on]))
-        XCTAssertNil(VirtualModeReading.agreement([off, .invalid(type: "CFString")]))
-        XCTAssertEqual(VirtualModeReading.agreement([.missing, off]), false)
-        XCTAssertEqual(VirtualModeReading.agreement([on, on]), true)
+        XCTAssertEqual(VirtualModeReading.agreement([]), .invalid)
+        XCTAssertEqual(VirtualModeReading.agreement([.missing]), .invalid)
+        XCTAssertEqual(VirtualModeReading.agreement([off]), .invalid)
+        XCTAssertEqual(VirtualModeReading.agreement([.missing, .missing]), .missing)
+        XCTAssertEqual(VirtualModeReading.agreement([off, on]), .invalid)
+        XCTAssertEqual(VirtualModeReading.agreement([off, .invalid(type: "CFString")]), .invalid)
+        XCTAssertEqual(VirtualModeReading.agreement([.missing, .invalid(type: "CFString")]), .invalid)
+        XCTAssertEqual(VirtualModeReading.agreement([.missing, off]), .disabled)
+        XCTAssertEqual(VirtualModeReading.agreement([on, .missing]), .enabled)
+        XCTAssertEqual(VirtualModeReading.agreement([on, on]), .enabled)
     }
 
     func testMultipleExternalDisplaysRequireSelectionEvenWithOneEligible() throws {
         let unknown = DisplaySnapshot(
             identity: DisplayIdentity(device: "", connection: ""), model: mock.snapshot.model,
-            registryEDID: Data(), serviceEDID: Data(), virtualMode: nil, hdr: .unknown,
+            registryEDID: Data(), serviceEDID: Data(), virtualMode: .invalid, hdr: .unknown,
             icc: nil, displayMode: "unknown", potentialEDR: 0, displayID: 20,
             issue: "個体・接続を照合できません")
         mock.additional = [unknown]
@@ -193,6 +232,19 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(try store.hasRecoveryRecord())
     }
 
+    func testMissingModeReleasesAtConfirmationDeadline() throws {
+        mock.reportedMode = .missing
+        let worker = session()
+        try worker.start()
+        let replacement = try XCTUnwrap(mock.override)
+        clock.time = try XCTUnwrap(worker.status.deadline)
+        XCTAssertThrowsError(try confirm(worker))
+        XCTAssertThrowsError(try worker.tick(parentAlive: true, stopRequested: false))
+        XCTAssertEqual(mock.calls, [replacement, nil])
+        XCTAssertNil(mock.override)
+        XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
     func testParentGoneBeforeSetterNeverWrites() throws {
         let worker = session(running: { false })
         XCTAssertThrowsError(try worker.start())
@@ -229,23 +281,50 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(try store.hasRecoveryRecord())
     }
 
+    func testMissingModeDoesNotConfirmOrReleaseWithMismatchedReadback() throws {
+        mock.reportedMode = .missing
+        mock.separateRegistry = mock.original
+        let worker = session()
+        XCTAssertThrowsError(try worker.start())
+        XCTAssertNil(worker.status.confirmation)
+        let replacement = try XCTUnwrap(mock.override)
+        XCTAssertThrowsError(try worker.stop())
+        XCTAssertEqual(mock.calls, [replacement])
+        XCTAssertTrue(try store.hasRecoveryRecord())
+    }
+
+    func testMissingModeDoesNotReleaseAfterSetterThrows() throws {
+        mock.reportedMode = .missing
+        mock.failAfterApply = true
+        let worker = session()
+        XCTAssertThrowsError(try worker.start())
+        let replacement = try XCTUnwrap(mock.override)
+        XCTAssertThrowsError(try worker.stop())
+        XCTAssertEqual(mock.calls, [replacement])
+        XCTAssertTrue(try store.hasRecoveryRecord())
+    }
+
     func testModeLostAfterSuccessfulSetterKeepsRecordUntilOriginalVerified() throws {
         let worker = session()
         mock.beforeRead = { [weak mock] _ in
-            if mock?.override != nil { mock?.known = false }
+            if mock?.override != nil { mock?.reportedMode = .missing }
         }
         XCTAssertThrowsError(try worker.start())
         XCTAssertEqual(try store.load()?.stage, .applied)
         XCTAssertThrowsError(try worker.stop())
         XCTAssertEqual(mock.calls.count, 1)
-        XCTAssertNotNil(mock.override)
+        let replacement = try XCTUnwrap(mock.override)
         mock.override = nil
         XCTAssertThrowsError(try worker.stop())
         XCTAssertTrue(try store.hasRecoveryRecord())
         mock.identity = DisplayIdentity(device: "device", connection: "reconnected")
+        mock.separateRegistry = replacement
+        XCTAssertThrowsError(try worker.stop())
+        XCTAssertTrue(try store.hasRecoveryRecord())
+        mock.separateRegistry = nil
         try worker.stop()
         XCTAssertTrue(worker.status.message.contains("仮想モードは不明"))
-        XCTAssertThrowsError(try originalEDID(mock.snapshot))
+        XCTAssertEqual(try originalEDID(mock.snapshot).data, mock.original)
         XCTAssertEqual(mock.calls.count, 1)
         XCTAssertFalse(try store.hasRecoveryRecord())
     }
@@ -268,6 +347,22 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(mock.calls.count, 1)
         mock.override = nil
         try worker.stop()
+        XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
+    func testMissingModeReconnectOnlyClearsRecordAfterOriginalReturns() throws {
+        mock.reportedMode = .missing
+        let worker = session()
+        try worker.start()
+        let replacement = try XCTUnwrap(mock.override)
+        mock.identity = DisplayIdentity(device: "device", connection: "reconnected")
+        XCTAssertThrowsError(try worker.stop())
+        XCTAssertEqual(mock.calls, [replacement])
+        XCTAssertTrue(try store.hasRecoveryRecord())
+
+        mock.override = nil
+        try worker.stop()
+        XCTAssertEqual(mock.calls, [replacement])
         XCTAssertFalse(try store.hasRecoveryRecord())
     }
 
@@ -297,6 +392,42 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(mock.override)
         XCTAssertEqual(mock.calls.count, 2)
         XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
+    func testMissingModeRecoversAfterWorkerExit() throws {
+        mock.reportedMode = .missing
+        var worker: DisplaySession? = session()
+        try worker?.start()
+        let replacement = try XCTUnwrap(mock.override)
+        worker = nil
+
+        XCTAssertNotNil(try DisplaySession.recover(backend: mock, store: store, boot: "boot", ownedBy: nil))
+        XCTAssertEqual(mock.calls, [replacement, nil])
+        XCTAssertNil(mock.override)
+        XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
+    func testLegacyJournalDoesNotOptIntoMissingModeRecovery() throws {
+        var worker: DisplaySession? = session()
+        try worker?.start()
+        worker = nil
+        var journal = try XCTUnwrap(store.load())
+        journal.startedWithoutMode = nil
+        try store.save(journal)
+        mock.reportedMode = .missing
+        XCTAssertThrowsError(try DisplaySession.restore(mock, store: store, boot: "boot", pause: {}))
+        XCTAssertEqual(mock.calls.count, 1)
+        XCTAssertTrue(try store.hasRecoveryRecord())
+    }
+
+    func testMissingModeDoesNotIgnoreExplicitConflictDuringRelease() throws {
+        mock.reportedMode = .missing
+        let worker = session()
+        try worker.start()
+        mock.reportedMode = .invalid
+        XCTAssertThrowsError(try worker.stop())
+        XCTAssertEqual(mock.calls.count, 1)
+        XCTAssertTrue(try store.hasRecoveryRecord())
     }
 
     func testAfterRebootNeverClearsPossibleForeignOverride() throws {
@@ -351,6 +482,28 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(mock.calls.count, 2)
     }
 
+    func testMissingModeWatchReappliesOnWakeAndRequiresNewConfirmation() throws {
+        mock.reportedMode = .missing
+        let worker = session(.persistent)
+        try worker.start()
+        let first = try XCTUnwrap(worker.status.confirmation)
+        let replacement = try XCTUnwrap(mock.override)
+        try confirm(worker)
+        try worker.tick(parentAlive: true, stopRequested: false, events: [.sleep])
+        XCTAssertEqual(worker.status.phase, .sleeping)
+        mock.override = nil
+        try worker.tick(parentAlive: true, stopRequested: false, events: [.wake])
+        clock.time += 2
+        try worker.tick(parentAlive: true, stopRequested: false)
+        XCTAssertEqual(worker.status.phase, .confirm)
+        XCTAssertEqual(mock.calls, [replacement, replacement])
+        XCTAssertThrowsError(try worker.confirm(generation: first.generation))
+        try confirm(worker)
+        try worker.stop()
+        XCTAssertEqual(mock.calls, [replacement, replacement, nil])
+        XCTAssertFalse(try store.hasRecoveryRecord())
+    }
+
     func testUnplugStopsRatherThanWritingToReconnectedDisplay() throws {
         let worker = session(.persistent)
         try worker.start()
@@ -396,6 +549,21 @@ final class SessionTests: XCTestCase {
         XCTAssertThrowsError(try worker.tick(parentAlive: true, stopRequested: false))
         XCTAssertThrowsError(try worker.stop())
         XCTAssertEqual(mock.calls.count, 1)
+    }
+
+    func testMissingModeWatchDoesNotReleaseForeignEDID() throws {
+        mock.reportedMode = .missing
+        let worker = session(.persistent)
+        try worker.start()
+        try confirm(worker)
+        let replacement = try XCTUnwrap(mock.override)
+        let foreign = try EDID(mock.original).preview(800).data
+        mock.override = foreign
+        XCTAssertThrowsError(try worker.tick(parentAlive: true, stopRequested: false))
+        XCTAssertThrowsError(try worker.stop())
+        XCTAssertEqual(mock.calls, [replacement])
+        XCTAssertEqual(mock.override, foreign)
+        XCTAssertTrue(try store.hasRecoveryRecord())
     }
 
     func testICCChangesAreReportedAndPreserved() throws {

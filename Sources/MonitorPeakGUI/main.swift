@@ -24,7 +24,7 @@ final class PeakModel: ObservableObject {
     func start() {
         guard timer == nil else { return }
         let warning = NSAlert()
-        warning.messageText = "起動時の警告"
+        warning.messageText = "HDR 検証ツールの使用前に"
         warning.informativeText = startupWarning
         warning.alertStyle = .warning
         warning.runModal()
@@ -260,9 +260,13 @@ struct PeakWindow: View {
                 Button("更新") { model.load() }.disabled(model.active)
                 Button("画面を識別", action: model.identify).disabled(model.active || model.screens.isEmpty)
             }
+            if model.screen?.virtualMode == .missing {
+                Text("仮想モードは不明です。適用前後の EDID を比較します。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if let screen = model.screen, let current = try? EDID(screen.registryEDID) {
                 HStack {
-                    value("元のピーク", code: model.originalCode ?? model.original?.maximumCode)
+                    value("適用前のピーク", code: model.originalCode ?? model.original?.maximumCode)
                     Spacer()
                     value("現在のピーク", code: current.maximumCode)
                 }

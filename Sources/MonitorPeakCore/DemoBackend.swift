@@ -29,7 +29,7 @@ public final class DemoBackend: DisplayBackend {
         }
         return [DisplaySnapshot(identity: Self.identity, model: "デモ HDR ディスプレイ",
                                 registryEDID: current ?? Self.original, serviceEDID: current ?? Self.original,
-                                virtualMode: current != nil, hdr: .enabled, icc: "synthetic",
+                                virtualMode: current == nil ? .disabled : .enabled, hdr: .enabled, icc: "synthetic",
                                 displayMode: "3840×2160 @ 60 Hz", potentialEDR: 4, displayID: 1,
                                 diagnostics: [
                                     "合成 IORegistry と AV の EDID は一致",

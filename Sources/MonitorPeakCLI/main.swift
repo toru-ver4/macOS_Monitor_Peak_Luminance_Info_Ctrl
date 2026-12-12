@@ -8,7 +8,7 @@ private let help = """
   status                             現在値・仮想モード・復旧記録
   diagnose                           照合状況と取得元を読み取り専用で診断
   preview [--display ID] NITS          変更案
-  backup  [--display ID]               照合済みの元 EDID を保存
+  backup  [--display ID]               現在の EDID を保存
   apply   [--display ID] NITS --accept-risk
   watch   [--display ID] NITS --accept-risk
   stop | reset                       監視を停止して所有する変更を解除
@@ -122,7 +122,7 @@ private func describe(_ screen: DisplaySnapshot, detailed: Bool, diagnostic: Boo
     let number = screen.displayID.map { "画面 \($0)  " } ?? ""
     print("\(number)\(screen.selectionID)  \(screen.model)  \(value)")
     if detailed {
-        let virtual = screen.virtualMode.map { $0 ? "有効" : "解除済み" } ?? "不明"
+        let virtual = screen.virtualMode.description
         print("  仮想モード \(virtual)、HDR \(screen.hdr.rawValue)、\(screen.displayMode)、潜在 EDR \(screen.potentialEDR)")
     }
     do { _ = try originalEDID(screen) }
@@ -228,10 +228,13 @@ private func run(_ arguments: [String]) throws -> Int32 {
         print("バックアップ \(try environment.backup(screen).path)")
         return 0
     }
+    if screen.virtualMode == .missing {
+        print("仮想モードは不明です。現在の EDID を基準にします。")
+    }
     let edid = try originalEDID(screen)
     guard let nits else { throw UsageError("nits 数値を指定してください") }
     let preview = try edid.preview(nits)
-    print(String(format: "元 %.2f nits、希望 %.2f nits → %.2f nits（コード %d）",
+    print(String(format: "現在 %.2f nits、希望 %.2f nits → %.2f nits（コード %d）",
                  EDID.nits(edid.maximumCode), preview.requested, preview.encoded, preview.code))
     if let old = preview.originalMinimum, let new = preview.encodedMinimum {
         print(String(format: "最低輝度の換算値 %.4f → %.4f nits", old, new))

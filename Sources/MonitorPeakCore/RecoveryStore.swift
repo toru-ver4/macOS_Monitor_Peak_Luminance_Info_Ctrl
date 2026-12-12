@@ -25,6 +25,8 @@ struct RecoveryRecord: Codable {
     var observedMode: String?
     var observedEDR: Double?
     var connectionInterrupted: Bool?
+    // Absent in older journals. Never infer a missing-key session from current readings.
+    var startedWithoutMode: Bool?
 }
 
 public final class RecoveryStore {

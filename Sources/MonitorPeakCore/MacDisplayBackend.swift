@@ -271,7 +271,7 @@ public final class MacDisplayBackend: DisplayBackend {
         let values = try candidates()
         let match = try uniqueDisplay(snapshot.identity, in: values.map(\.0))
         guard let service = values.first(where: { $0.0.identity == match.identity })?.1,
-              let mode = match.virtualMode, mode == snapshot.virtualMode,
+              match.virtualMode == snapshot.virtualMode,
               match.registryEDID == snapshot.registryEDID, match.serviceEDID == snapshot.serviceEDID else {
             throw PeakError("IOKit 呼び出し直前に対象が変化しました")
         }
@@ -282,7 +282,10 @@ public final class MacDisplayBackend: DisplayBackend {
                 throw PeakError("許可されていない EDID 差分です")
             }
         } else {
-            guard mode else { throw PeakError("解除できる仮想モードがありません") }
+            // Session.restore has verified the journal and the exact replacement bytes.
+            guard match.virtualMode == .enabled || match.virtualMode == .missing else {
+                throw PeakError("解除できる仮想モードがありません")
+            }
         }
         try authorize()
         let result = set(service, edid == nil ? 0 : 1, edid.map { $0 as CFData })

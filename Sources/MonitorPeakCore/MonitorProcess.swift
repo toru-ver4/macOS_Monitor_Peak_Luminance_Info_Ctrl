@@ -77,7 +77,9 @@ public enum ExecutionEnvironment {
             }
             let snapshot = try uniqueDisplay(selected.identity, in: backend().displays())
             let original = try originalEDID(snapshot)
-            guard original.data == selected.registryEDID else { throw PeakError("選択後に元 EDID が変化しました") }
+            guard original.data == selected.registryEDID, snapshot.virtualMode == selected.virtualMode else {
+                throw PeakError("選択後に EDID または仮想モードが変化しました")
+            }
             return try store.backup(snapshot)
         }
     }
@@ -99,7 +101,7 @@ public enum ExecutionEnvironment {
             for _ in 0..<120 {
                 if let state = try? readStatus(directory), state.phase == .restored { return state.message }
                 if let state = try? readStatus(directory), state.phase == .failed { throw PeakError(state.message) }
-                if try store.load() == nil { return "両経路で元 EDID を確認しました" }
+                if try store.load() == nil { return "復旧記録は解消されました。status で現在値を確認してください" }
                 Thread.sleep(forTimeInterval: 0.1)
             }
             throw PeakError("監視プロセスから解除の応答がありません。表示の復旧手順を確認してください")
