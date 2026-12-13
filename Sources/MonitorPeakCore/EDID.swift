@@ -94,11 +94,17 @@ public struct EDID {
         minimumCode = minimum == 0 ? nil : minimum
     }
 
-    public func preview(_ requested: Double) throws -> PeakPreview {
+    public enum PeakRounding { case nearestCode, atLeast }
+
+    public func preview(_ requested: Double, rounding: PeakRounding = .nearestCode) throws -> PeakPreview {
         guard requested.isFinite, (Self.nits(1)...Self.nits(255)).contains(requested) else {
             throw PeakError("指定輝度が有効範囲外です")
         }
-        let code = UInt8((32 * log2(requested / 50)).rounded())
+        var code = UInt8((32 * log2(requested / 50)).rounded())
+        // Compare actual encoded values. ceil(log2(...)) can overshoot at exact boundaries.
+        if rounding == .atLeast, code < 255, Self.nits(code) < requested {
+            code += 1
+        }
         guard code >= (averageCode ?? 1),
               averageCode.map({ requested >= Self.nits($0) }) ?? true else {
             throw PeakError("符号化後の最大輝度が全画面平均を下回ります")

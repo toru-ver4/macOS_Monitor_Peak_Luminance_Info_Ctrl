@@ -30,6 +30,36 @@ final class EDIDTests: XCTestCase {
         }
     }
 
+    func testPresetCeilingsAndWorkerRoundTrip() throws {
+        let edid = try EDID(syntheticEDID())
+        for (nits, code) in [(400.0, 96), (600, 115), (1000, 139), (2000, 171), (4000, 203), (10000, 245)] {
+            let preview = try edid.preview(nits, rounding: .atLeast)
+            XCTAssertEqual(Int(preview.code), code)
+            XCTAssertGreaterThanOrEqual(preview.encoded, nits)
+            XCTAssertLessThan(EDID.nits(preview.code - 1), nits)
+            // ApplyRequest carries the encoded value to the existing worker.
+            XCTAssertEqual(try edid.preview(preview.encoded).data, preview.data)
+        }
+    }
+
+    func testCeilingAtEveryCodeBoundary() throws {
+        let edid = try EDID(syntheticEDID(extensions: [hdrBlock(average: 0)]))
+        for code in UInt8(1)...255 {
+            let exact = EDID.nits(code)
+            XCTAssertEqual(try edid.preview(exact, rounding: .atLeast).code, code)
+            if code < 255 {
+                XCTAssertEqual(try edid.preview(exact.nextUp, rounding: .atLeast).code, code + 1)
+            }
+            if code > 1 {
+                XCTAssertEqual(try edid.preview(exact.nextDown, rounding: .atLeast).code, code)
+            }
+        }
+        for input in [EDID.nits(1).nextDown, EDID.nits(255).nextUp, Double.nan, .infinity] {
+            XCTAssertThrowsError(try edid.preview(input, rounding: .atLeast))
+        }
+        XCTAssertThrowsError(try EDID(syntheticEDID()).preview(199, rounding: .atLeast))
+    }
+
     func testPreservesAllExtensionsAndOnlyChangesTwoBytes() throws {
         var unknown = [UInt8](repeating: 0x43, count: 128)
         unknown[0] = 0x70

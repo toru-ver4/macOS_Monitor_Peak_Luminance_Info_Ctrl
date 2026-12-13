@@ -7,7 +7,31 @@ final class PeakModel: ObservableObject {
     let environment: ExecutionEnvironment
     @Published var screens: [DisplaySnapshot] = []
     @Published var selected = ""
-    @Published var nits = "400"
+    static let presets = [400, 600, 1000, 2000, 4000, 10000]
+    @Published var preset = 400 {
+        didSet { customInput = .text(String(preset)) }
+    }
+    @Published var custom = false
+    @Published var customInput = CustomInput.text("400")
+
+    enum CustomInput {
+        case text(String)
+        case slider(UInt8)
+
+        var value: Double? {
+            switch self {
+            case .text(let text): return Double(text.trimmingCharacters(in: .whitespaces))
+            case .slider(let code): return EDID.nits(code)
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .text(let text): return text
+            case .slider(let code): return String(format: "%.2f", EDID.nits(code))
+            }
+        }
+    }
     @Published var mode: SessionMode = .temporary
     @Published var notice = ""
     @Published var status: SessionStatus?
@@ -48,8 +72,8 @@ final class PeakModel: ObservableObject {
     }
 
     var preview: PeakPreview? {
-        guard let original, let value = Double(nits) else { return nil }
-        return try? original.preview(value)
+        guard let original, let value = custom ? customInput.value : Double(preset) else { return nil }
+        return try? original.preview(value, rounding: .atLeast)
     }
 
     @discardableResult
@@ -98,9 +122,7 @@ final class PeakModel: ObservableObject {
     private func saveOriginal(_ screen: DisplaySnapshot) {
         backupReady = false
         do {
-            let saved = try environment.backup(screen)
-            let message = "バックアップ \(saved.path)"
-            if !notice.contains(message) { notice = [notice, message].filter { !$0.isEmpty }.joined(separator: "\n") }
+            _ = try environment.backup(screen)
             backupReady = true
         } catch { notice = error.localizedDescription }
     }
@@ -152,7 +174,7 @@ final class PeakModel: ObservableObject {
     }
 
     func apply() {
-        guard !active, backupReady, let screen, let original, let preview, let value = Double(nits) else { return }
+        guard !active, backupReady, let screen, let original, let preview else { return }
         guard preview.data != original.data else { notice = "同じ輝度コードです"; return }
         hideIdentification()
         do {
@@ -163,7 +185,7 @@ final class PeakModel: ObservableObject {
                 return
             }
             worker = try MonitorProcess(environment: environment,
-                                        request: ApplyRequest(snapshot: screen, nits: value, mode: mode))
+                                        request: ApplyRequest(snapshot: screen, nits: preview.encoded, mode: mode))
             activeBaseline = original
             active = true
             status = nil
@@ -247,82 +269,287 @@ struct PeakWindow: View {
     @ObservedObject var model: PeakModel
     @State private var consent = false
 
+    private var unchanged: Bool {
+        guard let preview = model.preview else { return false }
+        return preview.code == model.original?.maximumCode
+    }
+
+    private var phaseLabel: String {
+        switch model.status?.phase {
+        case .confirm: return "画面を確認"
+        case .active: return "適用中"
+        case .sleeping: return "復帰待ち"
+        case .failed: return "要確認"
+        case .restored: return "解除済み"
+        case .unchanged: return "変更なし"
+        case .starting: return "準備中"
+        case nil:
+            if model.active { return "処理中" }
+            if model.screen == nil { return "未選択" }
+            return model.backupReady ? "待機中" : "要確認"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(model.environment.isDemo ? "MonitorPeak デモ" : "MonitorPeak").font(.largeTitle.bold())
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: "display.and.arrow.down").font(.system(size: 27, weight: .medium))
+                    .foregroundStyle(.tint).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("MonitorPeak").font(.title.bold())
+                        if model.environment.isDemo {
+                            Text("デモ").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(.quaternary, in: Capsule())
+                        }
+                    }
+                    Text("仮想 EDID で外付け画面のピーク輝度情報を変更します。HDR Reference White (203 nits) の調整は未対応です。")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    displayStep
+                    Divider()
+                    peakStep
+                    Divider()
+                    modeStep
+                    Spacer(minLength: 0)
+                    applyControls
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
+                VStack(alignment: .leading, spacing: 14) {
+                    readout
+                    activity
+                }
+                .frame(width: 298)
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 824, minHeight: 594)
+        .confirmationDialog("画面を確認できる状態で適用しますか？", isPresented: $consent, titleVisibility: .visible) {
+            Button("リスクに同意して適用", action: model.apply)
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("適用後、15 秒以内に画面を確認してください。確認しないと自動で解除を試みます。")
+        }
+    }
+
+    private func step(_ number: Int, _ title: String) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: "\(number).circle.fill").font(.title2).foregroundStyle(.tint)
+                .accessibilityLabel("手順 \(number)")
+            Text(title).font(.headline)
+        }
+    }
+
+    private var displayStep: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            step(1, "外付けディスプレイを選ぶ")
             HStack {
                 Picker("外付けディスプレイ", selection: Binding(get: { model.selected }, set: model.choose)) {
                     Text("選択してください").tag("")
                     ForEach(model.screens, id: \.selectionID) {
                         Text("画面 \($0.displayID ?? 0)　\($0.model)　\($0.selectionID)").tag($0.selectionID)
                     }
-                }.disabled(model.active)
-                Button("更新") { model.load() }.disabled(model.active)
-                Button("画面を識別", action: model.identify).disabled(model.active || model.screens.isEmpty)
-            }
-            if model.screen?.virtualMode == .missing {
-                Text("仮想モードは不明です。適用前後の EDID を比較します。")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            if let screen = model.screen, let current = try? EDID(screen.registryEDID) {
-                HStack {
-                    value("適用前のピーク", code: model.original?.maximumCode)
-                    Spacer()
-                    value("現在のピーク", code: current.maximumCode)
-                }
-            }
+                }.labelsHidden().frame(minWidth: 160, maxWidth: .infinity)
+                Button("画面を識別", action: model.identify).disabled(model.screens.isEmpty)
+                Button("更新", systemImage: "arrow.clockwise") { model.load() }
+                    .labelStyle(.iconOnly).help("接続中の画面を再取得")
+            }.disabled(model.active)
+        }
+    }
+
+    private var peakStep: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                TextField("希望値", text: $model.nits).textFieldStyle(.roundedBorder).frame(width: 120)
-                Text("nits")
-                if let original = model.original {
-                    let low = Double(original.averageCode ?? 1)
-                    let high = 255.0
-                    if low < high {
-                        Slider(value: Binding(
-                            get: { Double(model.preview?.code ?? original.maximumCode) },
-                            set: { model.nits = String(EDID.nits(UInt8($0))) }
-                        ), in: low...high, step: 1)
-                        .accessibilityLabel("最大輝度コード")
+                step(2, "ピーク輝度を選ぶ")
+                Spacer()
+                Picker("指定方法", selection: $model.custom) {
+                    Text("プリセット").tag(false)
+                    Text("カスタム").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 186)
+            }
+            Group {
+                if model.custom {
+                    customInput
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                        ForEach(PeakModel.presets, id: \.self) { nits in
+                            presetButton(nits)
+                        }
                     }
                 }
-            }.disabled(model.active)
-            if let preview = model.preview {
-                Text(String(format: "符号化後 %.2f nits（コード %d）", preview.encoded, preview.code))
-                if let old = preview.originalMinimum, let new = preview.encodedMinimum {
-                    Text(String(format: "最低輝度の換算値 %.4f → %.4f nits", old, new))
-                } else { Text("最低輝度は不明です") }
+            }.frame(height: 80)
+            Text("指定値以上で最も近い値に切り上げます。発光輝度の実測値ではありません。")
+                .font(.callout).foregroundStyle(.secondary)
+        }.disabled(model.active)
+    }
+
+    private func presetButton(_ nits: Int) -> some View {
+        let chosen = model.preset == nits
+        let valid = model.original.map { (try? $0.preview(Double(nits), rounding: .atLeast)) != nil } ?? false
+        return Button {
+            model.preset = nits
+        } label: {
+            HStack(spacing: 4) {
+                if chosen { Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(.tint) }
+                Text(verbatim: "\(nits) nits").monospacedDigit().fontWeight(chosen ? .semibold : .regular)
             }
-            Picker("モード", selection: $model.mode) {
-                Text("Temporary（一時）").tag(SessionMode.temporary)
-                Text("Persistent（復帰時の再適用は一度まで）").tag(SessionMode.persistent)
-            }.disabled(model.active)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .foregroundStyle(Color.primary)
+            .background(chosen ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(chosen ? Color.accentColor : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!valid).opacity(valid ? 1 : 0.45)
+        .accessibilityAddTraits(chosen ? [.isSelected] : [])
+        .help(valid ? "\(nits) nits を選択" : "画面の選択と全画面平均輝度の下限を確認してください")
+    }
+
+    private var customInput: some View {
+        let low = model.original?.averageCode ?? 1
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button("適用") { consent = true }
-                    .disabled(!model.backupReady || model.preview == nil || model.active)
-                Button("再適用を停止して解除", action: model.stop)
-                Button("バックアップを Finder で開く", action: model.openBackups)
+                Text("希望値")
+                TextField("希望値", text: Binding(get: { model.customInput.label },
+                    set: { model.customInput = .text($0) }))
+                    .textFieldStyle(.roundedBorder).frame(width: 102).monospacedDigit()
+                Text("nits")
+                Spacer()
+                Text(String(format: "%.2f 〜 %.2f nits", EDID.nits(low), EDID.nits(255)))
+                    .font(.callout).foregroundStyle(.secondary)
             }
+            if low < 255 {
+                Slider(value: Binding(
+                    get: { Double(model.preview?.code ?? model.original?.maximumCode ?? low) },
+                    set: { model.customInput = .slider(UInt8($0.rounded())) }
+                ), in: Double(low)...255, step: 1)
+                .accessibilityLabel("最大輝度コード")
+                .accessibilityValue("\(model.customInput.label) nits")
+            } else {
+                Text("全画面平均が上限に達しているため、変更できません。")
+            }
+        }
+    }
+
+    private var modeStep: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            step(3, "適用方法を選ぶ")
+            Picker("適用方法", selection: $model.mode) {
+                Text("一時適用").tag(SessionMode.temporary)
+                Text("復帰時に再適用").tag(SessionMode.persistent)
+            }.pickerStyle(.segmented).labelsHidden().disabled(model.active)
+            Text(model.mode == .temporary
+                 ? "スリープから復帰しても再適用しません。"
+                 : "アプリ起動中に限り、スリープ復帰後に一度だけ再適用します。")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    private var applyControls: some View {
+        HStack(spacing: 10) {
+            Button("再適用を停止して解除", action: model.stop)
+            Spacer()
             if let challenge = model.status?.confirmation, model.status?.phase == .confirm {
                 Button("画面を確認しました（15 秒以内）") { model.confirm(challenge.generation) }
                     .buttonStyle(.borderedProminent)
+            } else {
+                Button { consent = true } label: {
+                    Text(model.active ? phaseLabel : "適用").frame(minWidth: 86)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.backupReady || model.preview == nil || model.active || unchanged)
             }
-            ScrollView {
-                Text(model.notice).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }.frame(minHeight: 86)
-        }
-        .padding(24)
-        .frame(minWidth: 580, minHeight: 440)
-        .confirmationDialog("画面を確認できる状態で適用しますか？", isPresented: $consent, titleVisibility: .visible) {
-            Button("リスクに同意して適用", action: model.apply)
-            Button("キャンセル", role: .cancel) {}
-        } message: { Text("適用後、15 秒以内に画面を確認してください。") }
+        }.controlSize(.large)
     }
 
-    private func value(_ label: String, code: UInt8?) -> some View {
-        VStack(alignment: .leading) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(code.map { String(format: "%.2f nits", EDID.nits($0)) } ?? "不明").font(.title2.monospacedDigit())
+    private var readout: some View {
+        let current = model.screen.flatMap { try? EDID($0.registryEDID) }
+        return VStack(alignment: .leading, spacing: 11) {
+            Label("ピーク輝度", systemImage: "sun.max").font(.headline)
+            row("適用前", model.original.map { String(format: "%.2f nits", EDID.nits($0.maximumCode)) } ?? "—")
+            row("現在の EDID", current.map { String(format: "%.2f nits", EDID.nits($0.maximumCode)) } ?? "—")
+            Divider()
+            if let preview = model.preview {
+                row("希望値", String(format: "%.2f nits", preview.requested))
+                Text("EDID に設定する値").foregroundStyle(.secondary).font(.callout)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(String(format: "%.2f", preview.encoded)).font(.system(size: 30, weight: .semibold, design: .rounded))
+                    Text("nits")
+                    Spacer()
+                    Text("コード \(preview.code)").font(.callout).foregroundStyle(.secondary)
+                }.monospacedDigit()
+                if unchanged {
+                    Text("適用前と同じ値です。").font(.callout)
+                } else if let old = preview.originalMinimum, let new = preview.encodedMinimum {
+                    Text(String(format: "最低輝度 %.4f → %.4f nits", old, new))
+                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                } else { Text("最低輝度は不明です").font(.callout) }
+            } else if let original = model.original {
+                Text(String(format: "%.2f 〜 %.2f nits の範囲で指定してください。",
+                            EDID.nits(original.averageCode ?? 1), EDID.nits(255)))
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("画面を選ぶと設定値を確認できます。").foregroundStyle(.secondary)
+            }
         }
+        .textSelection(.enabled)
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.accentColor.opacity(0.18)))
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).monospacedDigit().fontWeight(.medium)
+        }
+    }
+
+    private var activity: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("ステータス").font(.headline)
+                Spacer()
+                Text(phaseLabel).font(.callout.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(.quaternary, in: Capsule())
+            }
+            if model.status?.phase == .confirm {
+                Text("画面が映ったら、15 秒以内に確認ボタンを押してください。")
+                    .fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !model.notice.isEmpty { Text(model.notice) }
+                    if model.screen?.virtualMode == .missing {
+                        Text("仮想モードが不明のため、適用前後の EDID を比較します。").foregroundStyle(.secondary)
+                    }
+                    if model.notice.isEmpty && model.screen != nil {
+                        Text("適用後、15 秒以内に画面を確認しないと自動で解除を試みます。").foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }.frame(minHeight: 56)
+            Divider()
+            if model.backupReady {
+                Label("元の EDID を保存済み", systemImage: "checkmark.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Button("バックアップを Finder で開く", systemImage: "folder", action: model.openBackups)
+                .buttonStyle(.link)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
     }
 }
 
@@ -339,6 +566,7 @@ struct PeakApp: App {
                     model.start()
                 }
         }
+        .defaultSize(width: 860, height: 610)
         MenuBarExtra("MonitorPeak", systemImage: "sun.max") {
             PeakMenu(model: model)
         }
