@@ -44,7 +44,7 @@ public final class RecoveryStore {
         try Self.directory(root)
     }
 
-    private init(readOnly root: URL) throws {
+    init(readOnly root: URL) throws {
         self.root = root
         _ = try Self.validateDirectory(root, allowMissing: true)
     }
@@ -129,7 +129,7 @@ public final class RecoveryStore {
         return data
     }
 
-    private func readPrivateIfPresent(_ url: URL) throws -> Data? {
+    func readPrivateIfPresent(_ url: URL) throws -> Data? {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if fd == -1 && errno == ENOENT { return nil }
         guard fd >= 0 else { throw systemError("保存ファイルを開く操作") }

@@ -13,7 +13,15 @@ private let help = """
   watch   [--display ID] NITS --accept-risk
   stop | reset                       監視を停止して所有する変更を解除
   recover                            前回の復旧記録を照合して解除
+  white-status [--display ID]         基準白の線形設定と保存値
+  white-fit [--display ID] 実測nits --accept-risk   203 nits を目標に比例補正
+  white-set [--display ID] 線形値 --accept-risk      0.001 〜 1 の設定を試す
+  white-save [--display ID] 実測nits   現在の設定と測定値を保存
+  white-apply [--display ID] --accept-risk          保存した設定に戻す
+  white-restore [--display ID]        調整開始前の設定に戻す
   help                               このヘルプ
+
+基準白の変更は終了後も残ります。復帰には white-restore を使います。
 
 apply は一時モード、watch はスリープ復帰を監視します。
 適用後は期限内に表示された確認番号を入力し、終了時は Ctrl+C で解除します。
@@ -131,6 +139,41 @@ private func describe(_ screen: DisplaySnapshot, detailed: Bool, diagnostic: Boo
     if diagnostic { screen.diagnostics.forEach { print("  \($0)") } }
 }
 
+private func runWhite(_ command: String, options: [String], environment: ExecutionEnvironment,
+                      selection: String?) throws -> Int32 {
+    var args = options
+    if ["white-fit", "white-set", "white-apply"].contains(command) {
+        guard let index = args.firstIndex(of: "--accept-risk") else { throw UsageError("--accept-risk が必要です") }
+        args.remove(at: index)
+    }
+    let action: WhiteAction
+    switch command {
+    case "white-status": action = .status
+    case "white-apply": action = .apply
+    case "white-restore": action = .restore
+    case "white-fit", "white-set", "white-save":
+        guard args.count == 1, let value = Double(args.removeFirst()), value.isFinite, value > 0 else {
+            throw UsageError("正の有限な数値を 1 つ指定してください")
+        }
+        if command == "white-set" { action = .linear(Float(value)) }
+        else if command == "white-fit" { action = .fit(value) }
+        else { action = .save(value) }
+    default: throw UsageError("不明な基準白コマンドです")
+    }
+    guard args.isEmpty else { throw UsageError("余分な引数があります") }
+    let display = try selectDisplay(selection, in: environment.backend().displays())
+    let status = try environment.white(action, for: display)
+    print("\(display.model)  HDR Reference White (203 nits)  目標値・要実測")
+    print("現在の線形設定 \(status.current)")
+    if let original = status.original {
+        print("元の線形設定 \(original)　復帰は white-restore --display \(display.selectionID)")
+    } else { print("基準白の復帰記録なし") }
+    if let saved = status.preset {
+        print("保存値 \(saved.linear)　保存時の実測 \(saved.measured) nits")
+    }
+    return 0
+}
+
 private func run(_ arguments: [String]) throws -> Int32 {
     var args = arguments
     var demo = false
@@ -147,12 +190,13 @@ private func run(_ arguments: [String]) throws -> Int32 {
     let command = args.first ?? "help"
     if ["help", "--help", "-h"].contains(command) { print(help); return 0 }
 
-    guard ["list", "status", "diagnose", "preview", "backup", "apply", "watch", "stop", "reset", "recover"].contains(command) else {
+    let white = ["white-status", "white-fit", "white-set", "white-save", "white-apply", "white-restore"].contains(command)
+    guard white || ["list", "status", "diagnose", "preview", "backup", "apply", "watch", "stop", "reset", "recover"].contains(command) else {
         throw UsageError("不明なコマンドです")
     }
     var options = Array(args.dropFirst())
     let takesNits = ["preview", "apply", "watch"].contains(command)
-    let selects = takesNits || command == "backup"
+    let selects = white || takesNits || command == "backup"
     var selected: String?
     if selects, let start = options.firstIndex(of: "--display") {
         guard start + 1 < options.count else { throw UsageError("画面 ID を指定してください") }
@@ -160,6 +204,13 @@ private func run(_ arguments: [String]) throws -> Int32 {
         options.removeSubrange(start...start + 1)
     }
 
+    if white {
+        guard !demo || demoRoot != nil || command == "white-status" else {
+            throw UsageError("基準白のデモは --demo-root DIR で保存先を共有してください")
+        }
+        let environment: ExecutionEnvironment = demo ? .demo(demoRoot ?? ExecutionEnvironment.newDemoRoot()) : .live
+        return try runWhite(command, options: options, environment: environment, selection: selected)
+    }
     let writes = command == "apply" || command == "watch"
     if writes {
         guard let consent = options.firstIndex(of: "--accept-risk") else { throw UsageError("--accept-risk が必要です") }

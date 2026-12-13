@@ -38,6 +38,69 @@ final class PeakModel: ObservableObject {
     @Published var active = false
     @Published private var activeBaseline: EDID?
     @Published var backupReady = false
+    @Published var whiteTab = false
+    @Published var whiteState: WhiteStatus?
+    @Published var whiteNotice = ""
+    @Published var measured = ""
+    @Published var linear = ""
+    private let whiteOwner = UUID()
+    private var adjusted: [String: DisplaySnapshot] = [:]
+
+    func readWhite() {
+        measured = ""
+        linear = ""
+        whiteState = nil
+        whiteNotice = ""
+        guard let screen else { return }
+        do {
+            let state = try environment.white(.status, for: screen)
+            whiteState = state
+            linear = String(state.current)
+        } catch { whiteNotice = error.localizedDescription }
+    }
+
+    func adjustWhite(_ action: WhiteAction) {
+        guard let screen else { return }
+        switch action {
+        case .fit, .linear, .apply: adjusted[screen.identity.device] = screen
+        default: break
+        }
+        do {
+            let expected: Float?
+            switch action {
+            case .fit, .save: expected = whiteState?.current
+            default: expected = nil
+            }
+            let state = try environment.white(action, for: screen, owner: whiteOwner, expected: expected)
+            whiteState = state
+            linear = String(state.current)
+            measured = ""
+            switch action {
+            case .save: whiteNotice = "この画面の設定と実測値を保存しました。"
+            case .restore:
+                adjusted.removeValue(forKey: screen.identity.device)
+                whiteNotice = "調整開始前の線形設定に戻しました。"
+            default: whiteNotice = "線形設定を読み戻しました。同じパッチを再測定してください。"
+            }
+        } catch {
+            let message = error.localizedDescription
+            readWhite()
+            whiteNotice = message
+        }
+    }
+
+    private func restoreWhites() {
+        for display in adjusted.values {
+            do { _ = try environment.white(.restore, for: display, owner: whiteOwner, automatic: true) }
+            catch {
+                let alert = NSAlert()
+                alert.messageText = display.model + " の基準白を復元できませんでした"
+                alert.informativeText = error.localizedDescription + "\n再接続後に基準白の「元の設定に戻す」または white-restore を使ってください。"
+                alert.runModal()
+            }
+        }
+    }
+
     private var worker: MonitorProcess?
     private var timer: Timer?
     private var identificationPanels: [NSPanel] = []
@@ -56,6 +119,14 @@ final class PeakModel: ObservableObject {
             if let restored = try environment.checkRecovery() { notice = restored }
         } catch { notice = error.localizedDescription }
         guard load(initial: true) else { return }
+        do {
+            let pending = try screens.filter { try environment.whiteRestoreAvailable(for: $0) }
+            if !pending.isEmpty {
+                let names = pending.map(\.model).joined(separator: "、")
+                let hint = "\(names) に基準白の復帰記録があります。HDR Reference White (203 nits) で「元の設定に戻す」を選べます。"
+                notice = [hint, notice].filter { !$0.isEmpty }.joined(separator: "\n")
+            }
+        } catch { notice += "\n基準白の記録を確認できません。\(error.localizedDescription)" }
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -235,6 +306,7 @@ final class PeakModel: ObservableObject {
     }
 
     func terminate() {
+        restoreWhites()
         do { try worker?.stopAndWait() }
         catch {
             let alert = NSAlert()
@@ -303,30 +375,49 @@ struct PeakWindow: View {
                                 .background(.quaternary, in: Capsule())
                         }
                     }
-                    Text("仮想 EDID で外付け画面のピーク輝度情報を変更します。HDR Reference White (203 nits) の調整は未対応です。")
+                    Text(model.whiteTab ? "実測値を使って外付け画面の白を調整します。" : "仮想 EDID でピーク輝度情報を変更します。")
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                Picker("設定項目", selection: $model.whiteTab) {
+                    Text("ピーク輝度").tag(false)
+                    Text("HDR Reference White (203 nits)").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 344)
+                    .disabled(model.active && model.status?.phase != .active)
             }
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
                     displayStep
                     Divider()
-                    peakStep
-                    Divider()
-                    modeStep
-                    Spacer(minLength: 0)
-                    applyControls
+                    if model.whiteTab {
+                        whiteSteps
+                    } else {
+                        peakStep
+                        Divider()
+                        modeStep
+                        Spacer(minLength: 0)
+                        applyControls
+                    }
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
                 VStack(alignment: .leading, spacing: 14) {
-                    readout
-                    activity
+                    if model.whiteTab { whiteReadout }
+                    else {
+                        readout
+                        activity
+                    }
                 }
                 .frame(width: 298)
             }
+        }
+        .onChange(of: model.whiteTab) { _, showing in if showing { model.readWhite() } }
+        .onChange(of: model.selected) { _, _ in if model.whiteTab { model.readWhite() } }
+        .onChange(of: model.status?.phase) { _, phase in
+            if phase == .confirm { model.whiteTab = false }
+            else if model.whiteTab { model.readWhite() }
         }
         .padding(22)
         .frame(minWidth: 824, minHeight: 594)
@@ -357,9 +448,109 @@ struct PeakWindow: View {
                     }
                 }.labelsHidden().frame(minWidth: 160, maxWidth: .infinity)
                 Button("画面を識別", action: model.identify).disabled(model.screens.isEmpty)
-                Button("更新", systemImage: "arrow.clockwise") { model.load() }
+                Button("更新", systemImage: "arrow.clockwise") {
+                    model.load()
+                    if model.whiteTab { model.readWhite() }
+                }
                     .labelStyle(.iconOnly).help("接続中の画面を再取得")
             }.disabled(model.active)
+        }
+    }
+
+    private var measuredValue: Double? {
+        guard let value = Double(model.measured), value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    @ViewBuilder private var whiteSteps: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            step(2, "基準白を測って調整する")
+            Text("表示アプリで PQ 203 nits のパッチを開き、測色器で測った値を入力します。")
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+            HStack {
+                TextField("実測値", text: $model.measured).frame(width: 96)
+                Text("nits")
+                Spacer()
+                Button("203 nits に近づける") {
+                    if let value = measuredValue { model.adjustWhite(.fit(value)) }
+                }.disabled(measuredValue == nil)
+                .buttonStyle(.borderedProminent)
+            }
+            HStack {
+                Text("線形設定")
+                TextField("0.001 〜 1", text: $model.linear).frame(width: 108)
+                Slider(value: Binding(
+                    get: { min(1, max(0.001, Double(model.linear) ?? 0.05)) },
+                    set: { model.linear = String(format: "%.6f", $0) }
+                ), in: 0.001...1).accessibilityLabel("基準白の線形設定")
+                Button("試す") {
+                    if let value = Float(model.linear) { model.adjustWhite(.linear(value)) }
+                }.disabled(!(0.001...1.0).contains(Double(model.linear) ?? 0))
+            }
+            Text("通常のデスクトップにも影響します。線形設定は単位のない値です。")
+                .font(.callout).foregroundStyle(.secondary)
+            Divider().padding(.vertical, 4)
+            step(3, "再測定して設定を保存する")
+            Text("目標に合ったら、上の実測値を入れ直して現在の設定を保存します。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("現在の設定を保存") {
+                    if let value = measuredValue { model.adjustWhite(.save(value)) }
+                }.disabled(measuredValue == nil)
+                Button("保存した設定を適用") { model.adjustWhite(.apply) }
+                    .disabled(model.whiteState?.preset == nil)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .disabled(model.whiteState == nil)
+        Spacer(minLength: 0)
+        HStack {
+            Button("元の設定に戻す") { model.adjustWhite(.restore) }
+                .disabled(model.whiteState?.original == nil)
+            Spacer()
+            Button("設定を再取得", action: model.readWhite)
+        }.controlSize(.large)
+    }
+
+    private var whiteReadout: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("HDR Reference White (203 nits)", systemImage: "scope").font(.headline)
+                Text("203 nits は目標値です。画面の発光輝度は測色器で確認してください。")
+                    .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+                Divider()
+                row("調整前の線形設定", model.whiteState.map { String($0.original ?? $0.current) } ?? "—")
+                row("現在の線形設定", model.whiteState.map { String($0.current) } ?? "—")
+                if let measuredValue, let state = model.whiteState {
+                    row("補正案", (try? state.estimate(measured: measuredValue)).map { String($0) } ?? "範囲外")
+                }
+                Divider()
+                if let saved = model.whiteState?.preset {
+                    row("保存した線形設定", String(saved.linear))
+                    row("保存時の実測値", String(format: "%.2f nits", saved.measured))
+                } else {
+                    Text("この画面の保存値はありません。").foregroundStyle(.secondary)
+                }
+            }
+            .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.accentColor.opacity(0.18)))
+            VStack(alignment: .leading, spacing: 10) {
+                Text("ステータス").font(.headline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !model.whiteNotice.isEmpty { Text(model.whiteNotice) }
+                        if model.whiteState?.original != nil {
+                            Text("復帰用の設定があります。「元の設定に戻す」で調整前の値を復元できます。")
+                        }
+                        Text("このアプリでの調整は終了時に復元を試みます。ピーク輝度の解除は別操作です。")
+                            .foregroundStyle(.secondary)
+                        if model.active { Text("ピーク輝度　" + phaseLabel) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }
+            }.padding(18).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
         }
     }
 

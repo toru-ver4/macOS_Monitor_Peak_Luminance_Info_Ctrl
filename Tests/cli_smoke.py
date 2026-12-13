@@ -31,6 +31,35 @@ class CLISmoke(unittest.TestCase):
         self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
         return done
 
+    def test_white_workflow(self):
+        self.assertIn("現在の線形設定 0.05", self.run_cli("white-status").stdout)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.run_cli("white-fit", "100", expected=2)
+        self.run_cli("white-set", "2", "--accept-risk", expected=1)
+        self.run_cli("white-save", "nan", expected=2)
+        self.run_cli("white-apply", "--accept-risk", expected=1)
+        self.assertIn("現在の線形設定 0.1015", self.run_cli("white-fit", "100", "--accept-risk").stdout)
+        self.run_cli("white-save", "202.8")
+        self.assertIn("元の線形設定 0.05", self.run_cli("white-set", "0.11", "--accept-risk").stdout)
+        self.assertIn("現在の線形設定 0.05", self.run_cli("white-restore").stdout)
+        result = self.run_cli("white-apply", "--accept-risk")
+        self.assertIn("現在の線形設定 0.1015", result.stdout)
+        self.assertIn("保存時の実測 202.8 nits", result.stdout)
+        self.assertIn("基準白の復帰記録なし", self.run_cli("white-restore").stdout)
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.override.exists())
+
+    def test_white_and_peak_are_independent(self):
+        proc = self.start()
+        self.wait_for(lambda: self.has_phase("confirm"))
+        self.confirm(proc)
+        self.run_cli("white-set", "0.08", "--accept-risk")
+        self.run_cli("stop")
+        self.assertEqual(proc.wait(timeout=15), 0)
+        self.assert_restored()
+        self.assertIn("現在の線形設定 0.08", self.run_cli("white-status").stdout)
+        self.assertIn("現在の線形設定 0.05", self.run_cli("white-restore").stdout)
+
     def start(self, command="apply"):
         proc = subprocess.Popen([*self.cmd, command, "400", "--accept-risk"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
