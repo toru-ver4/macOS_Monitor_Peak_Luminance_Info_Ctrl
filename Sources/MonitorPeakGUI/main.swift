@@ -361,6 +361,7 @@ struct PeakWindow: View {
     @ObservedObject var model: PeakModel
     @State private var consent = false
     @State private var manualWhite = false
+    @State private var skippedWhite = false
 
     private var unchanged: Bool {
         guard let preview = model.preview else { return false }
@@ -384,40 +385,29 @@ struct PeakWindow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 14) {
-                Image(systemName: "display.and.arrow.down").font(.system(size: 27, weight: .medium))
-                    .foregroundStyle(.tint).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("MonitorPeak").font(.title.bold())
-                        if model.environment.isDemo {
-                            Text("デモ").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(.quaternary, in: Capsule())
-                        }
-                    }
-                    Text(model.whiteTab ? "外付け画面の基準白を簡易調整、または測色して調整します。" : "仮想 EDID でピーク輝度情報を変更します。")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Picker("設定項目", selection: $model.whiteTab) {
-                    Text("ピーク輝度").tag(false)
-                    Text("HDR Reference White (203 nits)").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 344)
-                    .disabled(model.active && model.status?.phase != .active)
-            }
+        VStack(alignment: .leading, spacing: 16) {
+            workflow
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
-                    displayStep
-                    Divider()
-                    if model.whiteTab {
-                        whiteSteps
+                    if peakApplied && !model.whiteTab {
+                        appliedSummary
                     } else {
-                        peakStep
+                        if peakApplied {
+                            step(1, "調整する画面を確認する")
+                            row("仮想 EDID の適用先", targetName)
+                        } else {
+                            displayStep
+                        }
                         Divider()
-                        modeStep
-                        Spacer(minLength: 0)
-                        applyControls
+                        if model.whiteTab {
+                            whiteSteps
+                        } else {
+                            peakStep
+                            Divider()
+                            modeStep
+                            Spacer(minLength: 0)
+                            applyControls
+                        }
                     }
                 }
                 .padding(20)
@@ -441,11 +431,13 @@ struct PeakWindow: View {
             if model.whiteTab { model.readWhite() }
         }
         .onChange(of: model.status?.phase) { _, phase in
-            if phase == .confirm { model.whiteTab = false }
-            else if model.whiteTab { model.readWhite() }
+            if phase == .confirm {
+                model.whiteTab = false
+                skippedWhite = false
+            } else if model.whiteTab { model.readWhite() }
         }
-        .padding(22)
-        .frame(minWidth: 824, minHeight: 594)
+        .padding(20)
+        .frame(minWidth: 824, minHeight: 610)
         .confirmationDialog("画面を確認できる状態で適用しますか？", isPresented: $consent, titleVisibility: .visible) {
             Button("リスクに同意して適用", action: model.apply)
             Button("キャンセル", role: .cancel) {}
@@ -453,6 +445,104 @@ struct PeakWindow: View {
             Text(model.autoWithPeak
                  ? "15 秒以内に画面を確認すると、基準白も約 203 nits に調整します。基準白は別途「元の設定に戻す」で解除します。"
                  : "適用後、15 秒以内に画面を確認してください。確認しないと自動で解除を試みます。")
+        }
+    }
+
+    private var peakApplied: Bool { model.active && model.status?.phase == .active }
+
+    private var targetName: String {
+        guard let screen = model.screen else { return "—" }
+        guard let id = screen.displayID else { return screen.model }
+        return "画面 \(id)　\(screen.model)"
+    }
+
+    private var workflow: some View {
+        HStack(spacing: 12) {
+            destination(white: false, title: "ピーク輝度の設定",
+                        detail: peakApplied ? "仮想 EDID を適用中" : "仮想 EDID で最大輝度を指定")
+            Image(systemName: "arrow.right").font(.title3.weight(.semibold))
+                .foregroundStyle(.secondary).accessibilityHidden(true)
+            destination(white: true, title: "基準白の調整", detail: "HDR Reference White (203 nits)")
+        }
+    }
+
+    private func destination(white: Bool, title: String, detail: String) -> some View {
+        let selected = model.whiteTab == white
+        return Button { model.whiteTab = white } label: {
+            HStack(spacing: 12) {
+                Image(systemName: white ? "slider.horizontal.3" : "sun.max")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(title).font(.title3.weight(.semibold))
+                        if white {
+                            Text("任意").font(.caption.bold()).padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                        } else if model.environment.isDemo {
+                            Text("デモ").font(.caption.bold())
+                        }
+                    }
+                    Text(detail).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !white && peakApplied {
+                    Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(.green)
+                }
+            }
+            .padding(.horizontal, 18).frame(maxWidth: .infinity, minHeight: 66)
+            .background(selected ? Color.accentColor.opacity(0.10) : Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .stroke(selected ? Color.accentColor : Color.secondary.opacity(0.28), lineWidth: selected ? 2 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.active && !peakApplied)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private var appliedSummary: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Label("仮想 EDID を適用しました", systemImage: "checkmark.circle.fill")
+                .font(.title2.bold()).foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 10) {
+                row("ディスプレイ", targetName)
+                row("ピーク輝度", model.preview.map { String(format: "%.2f nits", $0.encoded) } ?? "—")
+                row("適用方法", model.mode == .temporary ? "一時適用" : "復帰時に再適用")
+            }
+            Divider()
+            if !model.whiteResult.isEmpty {
+                Label("基準白の調整結果", systemImage: "slider.horizontal.3").font(.headline)
+                Text(model.whiteResult).textSelection(.enabled)
+                Button("基準白の確認・調整へ") { model.whiteTab = true }
+                    .controlSize(.large)
+            } else if skippedWhite {
+                Text("基準白の調整はスキップしました。").foregroundStyle(.secondary)
+                Button("基準白の調整へ") { model.whiteTab = true }.controlSize(.large)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("白の明るさも調整しますか？").font(.title3.bold())
+                    Text("ピーク輝度だけでは基準白の明るさは決まりません。必要に応じて、203 nits を目安に調整できます。")
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("このまま使う") { skippedWhite = true }
+                        Spacer()
+                        Button { model.whiteTab = true } label: {
+                            HStack {
+                                Text("基準白の調整へ")
+                                Image(systemName: "arrow.right")
+                            }
+                        }.buttonStyle(.borderedProminent)
+                    }.controlSize(.large).padding(.top, 4)
+                }
+                .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+            Spacer(minLength: 0)
+            Text("基準白の復元は「基準白の調整」→「元の設定に戻す」で行います。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("再適用を停止して解除", action: model.stop).controlSize(.large)
         }
     }
 
@@ -715,7 +805,7 @@ struct PeakWindow: View {
                     .buttonStyle(.borderedProminent)
             } else {
                 Button { consent = true } label: {
-                    Text(model.active ? phaseLabel : "適用").frame(minWidth: 86)
+                    Text(model.active ? phaseLabel : "仮想 EDID を適用").frame(minWidth: 86)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.backupReady || model.preview == nil || model.active || unchanged)
@@ -732,7 +822,7 @@ struct PeakWindow: View {
             Divider()
             if let preview = model.preview {
                 row("希望値", String(format: "%.2f nits", preview.requested))
-                Text("EDID に設定する値").foregroundStyle(.secondary).font(.callout)
+                Text(peakApplied ? "EDID に設定した値" : "EDID に設定する値").foregroundStyle(.secondary).font(.callout)
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(String(format: "%.2f", preview.encoded)).font(.system(size: 30, weight: .semibold, design: .rounded))
                     Text("nits")
@@ -768,6 +858,15 @@ struct PeakWindow: View {
         }
     }
 
+    private var activityMessage: String {
+        // The GUI already offers a Finder button. Keep display and ICC changes visible.
+        guard model.backupReady, peakApplied || model.status?.phase == .confirm,
+              model.notice == model.status?.message else { return model.notice }
+        return model.notice.components(separatedBy: "\n")
+            .filter { !$0.hasPrefix("バックアップ /") && !$0.hasPrefix("Finder で開くには open ") }
+            .joined(separator: "\n")
+    }
+
     private var activity: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -783,8 +882,8 @@ struct PeakWindow: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    if !model.whiteResult.isEmpty { Text("基準白　" + model.whiteResult) }
-                    if !model.notice.isEmpty { Text(model.notice) }
+                    if !peakApplied && !model.whiteResult.isEmpty { Text("基準白　" + model.whiteResult) }
+                    if !model.notice.isEmpty { Text(activityMessage) }
                     if model.screen?.virtualMode == .missing {
                         Text("仮想モードが不明のため、適用前後の EDID を比較します。").foregroundStyle(.secondary)
                     }
@@ -822,7 +921,7 @@ struct PeakApp: App {
                     model.start()
                 }
         }
-        .defaultSize(width: 860, height: 610)
+        .defaultSize(width: 860, height: 640)
         MenuBarExtra("MonitorPeak", systemImage: "sun.max") {
             PeakMenu(model: model)
         }
