@@ -35,6 +35,50 @@ final class ReferenceWhiteTests: XCTestCase {
         try control.perform(action, selected: display, owner: owner)
     }
 
+    func testAutoWhiteUsesCapAndPreservesMeasuredPreset() throws {
+        let initial = driver.value
+        try runAction(.linear(0.7546372))
+        try runAction(.save(203.24))
+        try runAction(.restore)
+        let plan = try XCTUnwrap(runAction(.status).auto203)
+        XCTAssertEqual(plan.limit, 276.781982421875)
+        XCTAssertEqual(plan.linear, 0.73342925, accuracy: 0.000001)
+        let applied = try runAction(.auto203)
+        XCTAssertEqual(applied.original, initial)
+        XCTAssertEqual(applied.current, plan.linear)
+        XCTAssertEqual(applied.preset?.linear, 0.7546372)
+        XCTAssertEqual(applied.preset?.measured, 203.24)
+        XCTAssertEqual(try runAction(.restore).current, initial)
+    }
+
+    func testWhiteScaleRejectsInvalidOrInconsistentReadings() throws {
+        let edid = try EDID(display.registryEDID)
+        let cap = 18_139_184.0
+        let scale = WhiteScale(cap: cap, level: 1_024_256)
+        XCTAssertNotNil(scale.estimate(current: 0.056466494, edid: edid))
+        XCTAssertNil(scale.estimate(current: 0.4, edid: edid))
+        for invalid in [0, -1, 200 * 65536.0, 1100 * 65536.0, Double.nan, .infinity] {
+            XCTAssertNil(WhiteScale(cap: invalid, level: nil).estimate(current: 0.1, edid: edid))
+        }
+        for invalid in [-1, cap + 1, Double.nan, .infinity] {
+            XCTAssertNil(WhiteScale(cap: cap, level: invalid).estimate(current: 0.1, edid: edid))
+        }
+    }
+
+    func testPeakAloneDoesNotDetermineWhite() throws {
+        let original = try EDID(display.registryEDID)
+        let scale = WhiteScale(cap: 18_139_184, level: nil)
+        for peak in [400.0, 600, 1000, 2000, 4000, 10000] {
+            let updated = try EDID(original.preview(peak, rounding: .atLeast).data)
+            XCTAssertEqual(scale.estimate(current: 0.2, edid: updated), scale.estimate(current: 0.2, edid: original))
+        }
+        let other = WhiteScale(cap: 400 * 65536, level: nil)
+        XCTAssertNotEqual(scale.estimate(current: 0.2, edid: original), other.estimate(current: 0.2, edid: original))
+        try backend.setVirtualEDID(original.preview(600).data, matching: display, authorize: {})
+        XCTAssertThrowsError(try runAction(.auto203))
+        XCTAssertTrue(driver.writes.isEmpty)
+    }
+
     func testFitSaveRestoreReapply() throws {
         let original = driver.value
         XCTAssertEqual(try runAction(.fit(100)).current, original * 2.03, accuracy: 0.000001)

@@ -263,6 +263,31 @@ public final class MacDisplayBackend: DisplayBackend {
         return Set(values).count == 1 ? values.first : nil
     }
 
+    // The brightness attributes belong to AppleCLCD2, not the DisplayPort EDID node.
+    // Never match by enumeration order, model name or peak alone.
+    public func whiteScale(for display: DisplaySnapshot) -> WhiteScale? {
+        guard let id = display.displayID, CGDisplayIsBuiltin(id) == 0 else { return nil }
+        let device = Device(display: id)
+        guard device.valid, Device(edid: display.registryEDID) == device else { return nil }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleCLCD2"),
+                                           &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var result: WhiteScale?
+        while case let node = IOIteratorNext(iterator), node != 0 {
+            defer { IOObjectRelease(node) }
+            guard let attrs = property(node, "DisplayAttributes") as? [String: Any],
+                  let product = attrs["ProductAttributes"] as? [String: Any],
+                  (product["LegacyManufacturerID"] as? NSNumber)?.uint32Value == device.vendor,
+                  (product["ProductID"] as? NSNumber)?.uint32Value == device.product,
+                  (product["SerialNumber"] as? NSNumber)?.uint32Value == device.serial else { continue }
+            guard result == nil, let cap = property(node, "BLNitsCap") as? NSNumber,
+                  let level = property(node, "IOMFBBrightnessLevel") as? NSNumber else { return nil }
+            result = WhiteScale(cap: cap.doubleValue, level: level.doubleValue)
+        }
+        return result
+    }
+
     public func displays() throws -> [DisplaySnapshot] { try candidates().map(\.0) }
 
     // NSScreen in the long-lived worker can retain pre-override headroom.

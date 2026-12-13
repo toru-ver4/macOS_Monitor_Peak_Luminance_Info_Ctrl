@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 public enum WhiteAction {
-    case status, linear(Float), fit(Double), save(Double), apply, restore
+    case status, auto203, linear(Float), fit(Double), save(Double), apply, restore
 }
 
 public struct WhitePreset: Codable {
@@ -11,7 +11,30 @@ public struct WhitePreset: Codable {
     public let measured: Double
 }
 
+// Empirical scale observed on an external HDR display. Neither property is a photometer.
+public struct WhiteScale {
+    let cap: Double
+    let level: Double?
+
+    func estimate(current: Float, edid: EDID) -> WhiteEstimate? {
+        let limit = cap / 65536
+        guard (203...EDID.nits(255)).contains(limit), (0...1).contains(current),
+              EDID.nits(edid.maximumCode) + 0.01 >= limit else { return nil }
+        if let level {
+            guard level.isFinite, (0...cap).contains(level),
+                  abs(level / cap - Double(current)) <= 0.001 else { return nil }
+        }
+        return WhiteEstimate(limit: limit, linear: Float(203 / limit))
+    }
+}
+
+public struct WhiteEstimate: Equatable {
+    public let limit: Double
+    public let linear: Float
+}
+
 public struct WhiteStatus {
+    public let auto203: WhiteEstimate?
     public let current: Float
     public let original: Float?
     public let preset: WhitePreset?
@@ -163,8 +186,19 @@ struct WhiteControl {
         if let expected, !matches(current, expected) {
             throw PeakError("測定中に線形設定が変わりました。現在値を再取得したので、測り直してください")
         }
+        func estimate(_ value: Float) -> WhiteEstimate? {
+            guard let edid = try? EDID(selected.registryEDID) else { return nil }
+            // Brightness readback can precede the corresponding IORegistry update.
+            for attempt in 0..<4 {
+                guard let scale = backend.whiteScale(for: selected) else { return nil }
+                if let result = scale.estimate(current: value, edid: edid) { return result }
+                if attempt < 3 { Thread.sleep(forTimeInterval: 0.05) }
+            }
+            return nil
+        }
+        let automaticTarget = estimate(current)
         func status(_ value: Float) -> WhiteStatus {
-            WhiteStatus(current: value, original: file.change?.original, preset: file.preset)
+            WhiteStatus(auto203: automaticTarget, current: value, original: file.change?.original, preset: file.preset)
         }
         func save() throws { try store.write(JSONEncoder().encode(file), to: url) }
 
@@ -189,6 +223,12 @@ struct WhiteControl {
             file.preset = WhitePreset(linear: try checkedTarget(current), measured: measured)
             try save()
             return status(current)
+        case .auto203:
+            guard let automaticTarget else {
+                throw PeakError("この画面では基準白の推定に必要な輝度情報を確認できません。保存値または手動調整を使ってください")
+            }
+            target = try checkedTarget(automaticTarget.linear)
+            restoring = false
         case .linear(let value):
             target = try checkedTarget(value)
             restoring = false
@@ -203,6 +243,13 @@ struct WhiteControl {
 
         guard try checkedID(selected) == id, matches(try driver.read(id), current) else {
             throw PeakError("操作中に画面または輝度が変わりました。再取得してください")
+        }
+        if case .auto203 = action {
+            let fresh = try uniqueDisplay(identity, in: backend.displays())
+            guard fresh.registryEDID == selected.registryEDID, fresh.serviceEDID == fresh.registryEDID,
+                  fresh.displayID == id, fresh.hdr == .enabled, estimate(current) == automaticTarget else {
+                throw PeakError("画面の設定が変わりました。再取得してから簡易調整してください")
+            }
         }
         if !restoring {
             if target == current { return status(current) }

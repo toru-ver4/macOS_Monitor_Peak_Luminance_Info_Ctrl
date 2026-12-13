@@ -31,6 +31,19 @@ class CLISmoke(unittest.TestCase):
         self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
         return done
 
+    def test_white_auto(self):
+        self.assertIn("推定上限 276.78", self.run_cli("white-status").stdout)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.run_cli("white-auto", expected=2)
+        self.run_cli("white-auto", "600", "--accept-risk", expected=2)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.run_cli("white-save", "203.1")
+        out = self.run_cli("white-auto", "--accept-risk").stdout
+        self.assertIn("現在の線形設定 0.733429", out)
+        self.assertIn("保存値 0.05", out)
+        self.assertIn("現在の線形設定 0.05", self.run_cli("white-restore").stdout)
+        self.assertFalse(self.override.exists())
+
     def test_white_workflow(self):
         self.assertIn("現在の線形設定 0.05", self.run_cli("white-status").stdout)
         self.assertEqual(list(self.root.iterdir()), [])

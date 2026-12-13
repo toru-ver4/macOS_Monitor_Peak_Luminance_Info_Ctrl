@@ -1,6 +1,6 @@
 # macOS Monitor Peak Luminance Info Ctrl
 
-Apple Silicon Mac の外付け HDR モニター向け検証ツールです。GUI と CLI から仮想 EDID でピーク輝度情報を変更し、測色器を使って基準白を調整できます。
+Apple Silicon Mac の外付け HDR モニター向け検証ツールです。GUI と CLI から仮想 EDID でピーク輝度情報を変更し、基準白を約 203 nits に簡易調整できます。測色した設定の保存と復元にも対応します。
 
 > [!WARNING]
 > **画面が映らなくなる恐れがあります。** 非公開 API を使います。無保証・自己責任です。<br>
@@ -51,15 +51,23 @@ GUI のプリセットと数値入力では、指定値以上で最も近い EDI
 | 4000 | 4060.96 | 203 |
 | 10000 | 10086.28 | 245 |
 
-ピーク輝度と基準白は独立した操作です。両方使う場合は、ピーク輝度の適用と確認を先に済ませてから基準白を測ります。
+基準白も合わせたい場合は、手順 3 で「画面の確認後に基準白も約 203 nits に簡易調整」にチェックしてから適用します。画面の確認後に一度だけ簡易調整します。復帰時の再適用と「再適用を停止して解除」はピーク輝度専用です。**基準白は別途「元の設定に戻す」で解除してください。**
 
 ## HDR Reference White (203 nits)
 
-外付け HDR 画面の macOS の線形輝度設定を使い、静止画の基準白を測色器で合わせる実験機能です。203 nits は目標です。非公開 API `DisplayServicesGetLinearBrightness` と `DisplayServicesSetLinearBrightness` で読み書きする数値に単位はありません。調整はデスクトップ全体に影響します。アプリごとの色変換や階調処理はそのままです。
+外付け HDR 画面の macOS の線形輝度設定を使い、静止画の基準白を合わせる実験機能です。203 nits は目標です。非公開 API `DisplayServicesGetLinearBrightness` と `DisplayServicesSetLinearBrightness` で読み書きする数値に単位はありません。調整はデスクトップ全体に影響します。アプリごとの色変換や階調処理はそのままです。
+
+### 測色器なしで簡易調整
+
+「HDR Reference White (203 nits)」で画面を選び、「簡易調整」→「約 203 nits に簡易調整」を押します。ピーク輝度の変更は不要です。測色済みの値がある場合は「保存した設定を適用」で再利用できます。簡易調整をしても保存値は変わりません。
+
+ピーク輝度だけでは、線形設定 1 に対応する白の輝度は決まりません。簡易調整では、IORegistry の `BLNitsCap ÷ 65536` を白の上限と仮定し、`203 ÷ 白の上限` を設定します。対象を一意に識別でき、`IOMFBBrightnessLevel ÷ BLNitsCap` が現在の線形設定に合い、上限が 203 nits 以上かつ EDID のピーク以下の場合に使えます。非公開の情報を使った推定のため、機種や OS によっては利用できません。
+
+AW3225QF と macOS 27.2.1 の一例では、ピーク 993.49 nits、白の上限 276.78 nits から線形設定 0.73343 を算出しました。Edge の 203 nits パッチは実測平均 198.31 nits（10 回、目標比 −2.3%）でした。測色器の機種別補正はしていません。他の表示条件やアプリで同じ精度になる保証はありません。
 
 ### GUI での測定と復帰
 
-1. 「HDR Reference White (203 nits)」で対象を選びます。プレビューなど検証したいアプリで PQ のテスト画像を HDR 表示し、中央の白を測ります。
+1. 「HDR Reference White (203 nits)」で対象を選び、「測色・手動」に切り替えます。プレビューなど検証したいアプリで PQ のテスト画像を HDR 表示し、中央の白を測ります。
 2. 測色器で測った輝度を「実測値」に入力し、「203 nits に近づける」を押します。現在の線形設定 × 203 ÷ 実測値で試算します。線形設定は 0.001 〜 1 の範囲でスライダーや直接入力からも試せます。測定値が動かない場合は補正を繰り返さず、元に戻してください。
 3. 同じ位置を測り直し、目標に合えばその実測値を入れて「現在の設定を保存」を押します。「保存した設定を適用」で再利用できます。測定後は左右の階調や他のアプリも確認してください。画像の大きさ、モニターのモード、ICC やピーク設定が変わった場合は再測定を推奨します。
 
@@ -78,11 +86,13 @@ BT.2020 / PQ、10 bit フルレンジ。左から順にコード 520・594・668
 
 ### CLI での基準白調整
 
-各コマンドは単独で終了します。**変更は `white-restore` まで残る場合があります。** `stop` はピーク輝度専用です。次はシミュレーション用の例です。実機では `--demo --demo-root "$dir"` を外し、例の数値を実測した値に置き換えます。外付けが複数なら各コマンドに `--display ID` を付けてください。
+各コマンドは単独で終了します。**変更は `white-restore` まで残る場合があります。** `stop` はピーク輝度専用です。`white-status` は読み取り専用で、簡易調整の可否と推定値も表示します。`white-auto --accept-risk` で簡易調整します。次はシミュレーション用の例です。実機では `--demo --demo-root "$dir"` を外し、例の数値を実測した値に置き換えます。外付けが複数なら各コマンドに `--display ID` を付けてください。
 
 ```sh
 dir=$(mktemp -d)
 .build/debug/monitor-peak --demo --demo-root "$dir" white-status
+.build/debug/monitor-peak --demo --demo-root "$dir" white-auto --accept-risk
+.build/debug/monitor-peak --demo --demo-root "$dir" white-restore
 .build/debug/monitor-peak --demo --demo-root "$dir" white-fit 100 --accept-risk
 .build/debug/monitor-peak --demo --demo-root "$dir" white-save 203.1
 .build/debug/monitor-peak --demo --demo-root "$dir" white-restore

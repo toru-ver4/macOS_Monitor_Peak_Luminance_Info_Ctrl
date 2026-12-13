@@ -39,6 +39,9 @@ final class PeakModel: ObservableObject {
     @Published private var activeBaseline: EDID?
     @Published var backupReady = false
     @Published var whiteTab = false
+    @Published var autoWithPeak = false
+    @Published var whiteResult = ""
+    private var pendingWhite: DisplaySnapshot?
     @Published var whiteState: WhiteStatus?
     @Published var whiteNotice = ""
     @Published var measured = ""
@@ -62,7 +65,7 @@ final class PeakModel: ObservableObject {
     func adjustWhite(_ action: WhiteAction) {
         guard let screen else { return }
         switch action {
-        case .fit, .linear, .apply: adjusted[screen.identity.device] = screen
+        case .auto203, .fit, .linear, .apply: adjusted[screen.identity.device] = screen
         default: break
         }
         do {
@@ -76,6 +79,8 @@ final class PeakModel: ObservableObject {
             linear = String(state.current)
             measured = ""
             switch action {
+            case .auto203:
+                whiteNotice = "簡易調整を適用しました。203 nits は推定値です。"
             case .save: whiteNotice = "この画面の設定と実測値を保存しました。"
             case .restore:
                 adjusted.removeValue(forKey: screen.identity.device)
@@ -87,6 +92,7 @@ final class PeakModel: ObservableObject {
             readWhite()
             whiteNotice = message
         }
+        whiteResult = whiteNotice
     }
 
     private func restoreWhites() {
@@ -257,6 +263,8 @@ final class PeakModel: ObservableObject {
             }
             worker = try MonitorProcess(environment: environment,
                                         request: ApplyRequest(snapshot: screen, nits: preview.encoded, mode: mode))
+            pendingWhite = autoWithPeak ? screen : nil
+            whiteResult = ""
             activeBaseline = original
             active = true
             status = nil
@@ -274,13 +282,24 @@ final class PeakModel: ObservableObject {
                     notice = current.message
                     load(updateNotice: false)
                 }
+                let firstConfirmation = status?.phase == .confirm && current.phase == .active
                 status = current
+                if firstConfirmation, let target = pendingWhite {
+                    pendingWhite = nil
+                    if wasRunning, let screen, screen.identity == target.identity,
+                       screen.registryEDID == preview?.data {
+                        adjustWhite(.auto203)
+                    } else {
+                        whiteResult = "ピークの適用先を再確認できず、基準白は変更していません。"
+                    }
+                }
             }
             if !wasRunning { finish() }
         } catch { notice = error.localizedDescription; finish() }
     }
 
     private func finish() {
+        pendingWhite = nil
         worker = nil
         active = false
         status = nil
@@ -294,6 +313,7 @@ final class PeakModel: ObservableObject {
     }
 
     func stop() {
+        pendingWhite = nil
         do {
             if let worker { try worker.stop() }
             else { notice = try environment.stop(); load(updateNotice: false) }
@@ -340,6 +360,7 @@ final class PeakDelegate: NSObject, NSApplicationDelegate {
 struct PeakWindow: View {
     @ObservedObject var model: PeakModel
     @State private var consent = false
+    @State private var manualWhite = false
 
     private var unchanged: Bool {
         guard let preview = model.preview else { return false }
@@ -375,7 +396,7 @@ struct PeakWindow: View {
                                 .background(.quaternary, in: Capsule())
                         }
                     }
-                    Text(model.whiteTab ? "実測値を使って外付け画面の白を調整します。" : "仮想 EDID でピーク輝度情報を変更します。")
+                    Text(model.whiteTab ? "外付け画面の基準白を簡易調整、または測色して調整します。" : "仮想 EDID でピーク輝度情報を変更します。")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -414,7 +435,11 @@ struct PeakWindow: View {
             }
         }
         .onChange(of: model.whiteTab) { _, showing in if showing { model.readWhite() } }
-        .onChange(of: model.selected) { _, _ in if model.whiteTab { model.readWhite() } }
+        .onChange(of: model.selected) { _, _ in
+            model.autoWithPeak = false
+            model.whiteResult = ""
+            if model.whiteTab { model.readWhite() }
+        }
         .onChange(of: model.status?.phase) { _, phase in
             if phase == .confirm { model.whiteTab = false }
             else if model.whiteTab { model.readWhite() }
@@ -425,7 +450,9 @@ struct PeakWindow: View {
             Button("リスクに同意して適用", action: model.apply)
             Button("キャンセル", role: .cancel) {}
         } message: {
-            Text("適用後、15 秒以内に画面を確認してください。確認しないと自動で解除を試みます。")
+            Text(model.autoWithPeak
+                 ? "15 秒以内に画面を確認すると、基準白も約 203 nits に調整します。基準白は別途「元の設定に戻す」で解除します。"
+                 : "適用後、15 秒以内に画面を確認してください。確認しないと自動で解除を試みます。")
         }
     }
 
@@ -464,7 +491,49 @@ struct PeakWindow: View {
 
     @ViewBuilder private var whiteSteps: some View {
         VStack(alignment: .leading, spacing: 10) {
-            step(2, "基準白を測って調整する")
+            HStack {
+                step(2, "基準白を調整する")
+                Spacer()
+                Picker("調整方法", selection: $manualWhite) {
+                    Text("簡易調整").tag(false)
+                    Text("測色・手動").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 192)
+            }
+            if manualWhite { measuredSteps }
+            else { simpleSteps }
+        }
+        .textFieldStyle(.roundedBorder)
+        Spacer(minLength: 0)
+        HStack {
+            Button("元の設定に戻す") { model.adjustWhite(.restore) }
+                .disabled(model.whiteState?.original == nil)
+            Spacer()
+            Button("設定を再取得", action: model.readWhite)
+        }.controlSize(.large)
+    }
+
+    @ViewBuilder private var simpleSteps: some View {
+        if let estimate = model.whiteState?.auto203 {
+            Text("測色器なしで、macOS が報告する輝度情報から設定値を推定します。")
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+            row("推定に使う白の上限", String(format: "%.2f nits", estimate.limit))
+            row("203 nits 相当の線形設定", String(format: "%.7f", estimate.linear))
+            Button("約 203 nits に簡易調整") { model.adjustWhite(.auto203) }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+        } else {
+            Text(model.screen == nil ? "外付け画面を選んでください。" : "輝度情報を確認できません。「設定を再取得」または「測色・手動」をお試しください。")
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+        }
+        Divider().padding(.vertical, 6)
+        step(3, "必要に応じて測色済みの値を使う")
+        Text("簡易調整で保存値は変わりません。デスクトップ全体の明るさが変わります。")
+            .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+        Button("保存した設定を適用") { model.adjustWhite(.apply) }
+            .disabled(model.whiteState?.preset == nil)
+    }
+
+    private var measuredSteps: some View {
+        VStack(alignment: .leading, spacing: 9) {
             Text("表示アプリで PQ 203 nits のパッチを開き、測色器で測った値を入力します。")
                 .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
             HStack {
@@ -501,15 +570,7 @@ struct PeakWindow: View {
                     .disabled(model.whiteState?.preset == nil)
             }
         }
-        .textFieldStyle(.roundedBorder)
         .disabled(model.whiteState == nil)
-        Spacer(minLength: 0)
-        HStack {
-            Button("元の設定に戻す") { model.adjustWhite(.restore) }
-                .disabled(model.whiteState?.original == nil)
-            Spacer()
-            Button("設定を再取得", action: model.readWhite)
-        }.controlSize(.large)
     }
 
     private var whiteReadout: some View {
@@ -521,7 +582,7 @@ struct PeakWindow: View {
                 Divider()
                 row("調整前の線形設定", model.whiteState.map { String($0.original ?? $0.current) } ?? "—")
                 row("現在の線形設定", model.whiteState.map { String($0.current) } ?? "—")
-                if let measuredValue, let state = model.whiteState {
+                if manualWhite, let measuredValue, let state = model.whiteState {
                     row("補正案", (try? state.estimate(measured: measuredValue)).map { String($0) } ?? "範囲外")
                 }
                 Divider()
@@ -639,6 +700,9 @@ struct PeakWindow: View {
                  ? "スリープから復帰しても再適用しません。"
                  : "アプリ起動中に限り、スリープ復帰後に一度だけ再適用します。")
                 .font(.callout).foregroundStyle(.secondary)
+            Toggle("画面の確認後に基準白も約 203 nits に簡易調整", isOn: $model.autoWithPeak)
+                .disabled(model.active || model.screen == nil)
+                .help("対応する外付け画面の明るさを変更します。基準白の解除は別操作です。")
         }
     }
 
@@ -719,6 +783,7 @@ struct PeakWindow: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
+                    if !model.whiteResult.isEmpty { Text("基準白　" + model.whiteResult) }
                     if !model.notice.isEmpty { Text(model.notice) }
                     if model.screen?.virtualMode == .missing {
                         Text("仮想モードが不明のため、適用前後の EDID を比較します。").foregroundStyle(.secondary)

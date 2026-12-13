@@ -14,6 +14,7 @@ private let help = """
   stop | reset                       監視を停止して所有する変更を解除
   recover                            前回の復旧記録を照合して解除
   white-status [--display ID]         基準白の線形設定と保存値
+  white-auto [--display ID] --accept-risk         測色器なしで基準白を約 203 nits に調整
   white-fit [--display ID] 実測nits --accept-risk   203 nits を目標に比例補正
   white-set [--display ID] 線形値 --accept-risk      0.001 〜 1 の設定を試す
   white-save [--display ID] 実測nits   現在の設定と測定値を保存
@@ -142,13 +143,14 @@ private func describe(_ screen: DisplaySnapshot, detailed: Bool, diagnostic: Boo
 private func runWhite(_ command: String, options: [String], environment: ExecutionEnvironment,
                       selection: String?) throws -> Int32 {
     var args = options
-    if ["white-fit", "white-set", "white-apply"].contains(command) {
+    if ["white-auto", "white-fit", "white-set", "white-apply"].contains(command) {
         guard let index = args.firstIndex(of: "--accept-risk") else { throw UsageError("--accept-risk が必要です") }
         args.remove(at: index)
     }
     let action: WhiteAction
     switch command {
     case "white-status": action = .status
+    case "white-auto": action = .auto203
     case "white-apply": action = .apply
     case "white-restore": action = .restore
     case "white-fit", "white-set", "white-save":
@@ -165,6 +167,10 @@ private func runWhite(_ command: String, options: [String], environment: Executi
     let status = try environment.white(action, for: display)
     print("\(display.model)  HDR Reference White (203 nits)  目標値・要実測")
     print("現在の線形設定 \(status.current)")
+    if let estimate = status.auto203 {
+        print(String(format: "簡易調整　推定上限 %.2f nits、203 nits 相当の線形設定 %.7f（実測なし）",
+                     estimate.limit, estimate.linear))
+    } else { print("簡易調整　利用不可") }
     if let original = status.original {
         print("元の線形設定 \(original)　復帰は white-restore --display \(display.selectionID)")
     } else { print("基準白の復帰記録なし") }
@@ -190,7 +196,7 @@ private func run(_ arguments: [String]) throws -> Int32 {
     let command = args.first ?? "help"
     if ["help", "--help", "-h"].contains(command) { print(help); return 0 }
 
-    let white = ["white-status", "white-fit", "white-set", "white-save", "white-apply", "white-restore"].contains(command)
+    let white = ["white-status", "white-auto", "white-fit", "white-set", "white-save", "white-apply", "white-restore"].contains(command)
     guard white || ["list", "status", "diagnose", "preview", "backup", "apply", "watch", "stop", "reset", "recover"].contains(command) else {
         throw UsageError("不明なコマンドです")
     }

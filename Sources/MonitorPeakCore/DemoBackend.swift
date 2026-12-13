@@ -9,7 +9,7 @@ public final class DemoBackend: DisplayBackend {
         base.replaceSubrange(0..<8, with: [0, 255, 255, 255, 255, 255, 255, 0])
         base[126] = 1
         var cta = [UInt8](repeating: 0, count: 128)
-        cta.replaceSubrange(0..<11, with: [2, 3, 11, 0, 0xe6, 6, 4, 1, 138, 64, 30])
+        cta.replaceSubrange(0..<11, with: [2, 3, 11, 0, 0xe6, 6, 4, 1, 138, 79, 30])
         base[127] = 0 &- base.reduce(UInt8(0), &+)
         cta[127] = 0 &- cta.reduce(UInt8(0), &+)
         return Data(base + cta)
@@ -17,6 +17,10 @@ public final class DemoBackend: DisplayBackend {
 
     public init(root: URL? = nil) {
         file = root?.appendingPathComponent("SyntheticOverride.bin")
+    }
+
+    public func whiteScale(for display: DisplaySnapshot) -> WhiteScale? {
+        WhiteScale(cap: 18_139_184, level: nil)
     }
 
     public func displays() throws -> [DisplaySnapshot] {
