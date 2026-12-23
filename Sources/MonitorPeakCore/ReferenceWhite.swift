@@ -19,7 +19,7 @@ public struct WhiteScale {
     func estimate(current: Float, edid: EDID) -> WhiteEstimate? {
         let limit = cap / 65536
         guard (203...EDID.nits(255)).contains(limit), (0...1).contains(current),
-              EDID.nits(edid.maximumCode) + 0.01 >= limit else { return nil }
+              let peak = edid.maximumNits, peak + 0.01 >= limit else { return nil }
         if let level {
             guard level.isFinite, (0...cap).contains(level),
                   abs(level / cap - Double(current)) <= 0.001 else { return nil }

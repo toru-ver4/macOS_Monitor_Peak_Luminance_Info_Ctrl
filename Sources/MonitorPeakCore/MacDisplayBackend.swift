@@ -199,6 +199,8 @@ public final class MacDisplayBackend: DisplayBackend {
             let issue: String?
             if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsActive(id) == 0 {
                 issue = "ミラーリング中または非アクティブの画面です"
+            } else if device.product == 0 {
+                issue = "製品 ID が 0 のため個体を照合できません。保存済み EDID は preview-file で確認できます"
             } else if !device.valid || graphicsMatches != 1 {
                 issue = "外付けディスプレイの個体を一意に照合できません"
             } else if service == nil || io?.registryID == nil || displayUUID == nil || screen == nil || mode == nil {
@@ -330,7 +332,7 @@ public final class MacDisplayBackend: DisplayBackend {
         if let edid {
             let original = try originalEDID(match)
             let target = try EDID(edid)
-            guard edid != original.data, try original.preview(EDID.nits(target.maximumCode)).data == edid else {
+            guard let peak = target.maximumNits, edid != original.data, try original.preview(peak).data == edid else {
                 throw PeakError("許可されていない EDID 差分です")
             }
         } else {

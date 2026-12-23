@@ -768,7 +768,7 @@ struct PeakWindow: View {
             }
             if low < 255 {
                 Slider(value: Binding(
-                    get: { Double(model.preview?.code ?? model.original?.maximumCode ?? low) },
+                    get: { Double(max(low, model.preview?.code ?? model.original?.maximumCode ?? low)) },
                     set: { model.customInput = .slider(UInt8($0.rounded())) }
                 ), in: Double(low)...255, step: 1)
                 .accessibilityLabel("最大輝度コード")
@@ -813,12 +813,17 @@ struct PeakWindow: View {
         }.controlSize(.large)
     }
 
+    private func peakLabel(_ edid: EDID?) -> String {
+        guard let edid else { return "—" }
+        return edid.maximumNits.map { String(format: "%.2f nits", $0) } ?? "未指定"
+    }
+
     private var readout: some View {
         let current = model.screen.flatMap { try? EDID($0.registryEDID) }
         return VStack(alignment: .leading, spacing: 11) {
             Label("ピーク輝度", systemImage: "sun.max").font(.headline)
-            row("適用前", model.original.map { String(format: "%.2f nits", EDID.nits($0.maximumCode)) } ?? "—")
-            row("現在の EDID", current.map { String(format: "%.2f nits", EDID.nits($0.maximumCode)) } ?? "—")
+            row("適用前", peakLabel(model.original))
+            row("現在の EDID", peakLabel(current))
             Divider()
             if let preview = model.preview {
                 row("希望値", String(format: "%.2f nits", preview.requested))
@@ -831,9 +836,13 @@ struct PeakWindow: View {
                 }.monospacedDigit()
                 if unchanged {
                     Text("適用前と同じ値です。").font(.callout)
+                } else if model.original?.needsMaximumInsertion == true {
+                    Text(peakApplied ? "最大輝度欄を追加しました。" : "最大輝度欄を 1 バイト追加します。").font(.callout)
                 } else if let old = preview.originalMinimum, let new = preview.encodedMinimum {
                     Text(String(format: "最低輝度 %.4f → %.4f nits", old, new))
                         .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                } else if let new = preview.encodedMinimum {
+                    Text(String(format: "最低輝度 不明 → %.4f nits", new)).font(.callout).monospacedDigit()
                 } else { Text("最低輝度は不明です").font(.callout) }
             } else if let original = model.original {
                 Text(String(format: "%.2f 〜 %.2f nits の範囲で指定してください。",

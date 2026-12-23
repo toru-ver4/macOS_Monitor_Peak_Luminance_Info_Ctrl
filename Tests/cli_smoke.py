@@ -1,4 +1,5 @@
 """Run the built CLI and its isolated synthetic monitor processes."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,29 @@ class CLISmoke(unittest.TestCase):
         self.run_cli("apply", "--display", "wrong", "400", "--accept-risk", expected=2)
         self.assertFalse(self.record.exists())
         self.assertFalse(self.override.exists())
+
+    def test_preview_file_without_display_or_recovery_access(self):
+        def block(prefix):
+            return prefix.ljust(127, b"\0") + bytes([-sum(prefix) % 256])
+
+        base = block(bytes([0] + [255] * 6 + [0] * 119 + [1]))
+        original = base + block(bytes([2, 3, 8, 0, 0xe3, 6, 7, 1]))
+        expected = base + block(bytes([2, 3, 9, 0, 0xe4, 6, 7, 1, 96]))
+        path = self.root / "test edid.bin"
+        path.write_bytes(original)
+        self.record.write_bytes(b"{")
+        result = self.run_cli("preview-file", str(path), "400")
+        self.assertIn("現在 未指定", result.stdout)
+        self.assertIn("コード 96", result.stdout)
+        self.assertIn(hashlib.sha256(original).hexdigest(), result.stdout)
+        self.assertIn(hashlib.sha256(expected).hexdigest(), result.stdout)
+        self.run_cli("preview-file", str(path), "nan", expected=2)
+        self.run_cli("preview-file", str(path), "400", "--accept-risk", expected=2)
+        self.assertEqual(path.read_bytes(), original)
+        path.write_bytes(original[:-1])
+        self.run_cli("preview-file", str(path), "400", expected=1)
+        self.assertEqual(self.record.read_bytes(), b"{")
+        self.assertEqual(set(self.root.iterdir()), {path, self.record})
 
     def test_read_only_commands_do_not_create_root(self):
         path = self.root / "absent"

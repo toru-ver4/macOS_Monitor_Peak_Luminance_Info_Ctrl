@@ -119,6 +119,7 @@ AW3225QF と macOS 27.2.1 では、線形設定を 2.03 倍にしても CoreDisp
 .build/debug/monitor-peak status
 .build/debug/monitor-peak diagnose
 .build/debug/monitor-peak preview --display ID 600
+.build/debug/monitor-peak preview-file EDID.bin 600
 .build/debug/monitor-peak backup --display ID
 .build/debug/monitor-peak apply --display ID 400 --accept-risk
 .build/debug/monitor-peak watch --display ID 800 --accept-risk
@@ -128,6 +129,7 @@ AW3225QF と macOS 27.2.1 では、線形設定を 2.03 倍にしても CoreDisp
 .build/debug/MonitorPeak
 ```
 
+- `preview-file EDID.bin 600` は保存済みの EDID バイナリを読み、600 nits に設定した場合のコード、元データと変更案の SHA-256 を表示します。`EDID.bin` は手元のファイルパスに置き換えてください。画面の接続は不要です。復旧記録を参照せず、ファイルも画面設定も変更しません。
 - `list`、`status`、`preview`、`diagnose` はデモを含め読み取り専用です。復旧記録の有無を報告します。`diagnose` では関連ノードごとの `VirtualEDIDMode` の有無・型、照合候補数、二経路の EDID の一致、HDR 情報源、変更用 SPI の有無を表示します。バックアップや復旧の書き込みは行いません。
 - 復旧記録が破損などで読み取れない場合、`diagnose` は標準エラーに理由を表示し、画面の診断を続けて終了コード 1 を返します。復旧状態は未確認のままで、`apply` と `watch` は拒否されます。
 - `apply` は Temporary、`watch` は Persistent で前面に残ります。実機では標準入力と標準出力を前面の対話端末に接続してください。`--accept-risk` は適用前の同意です。適用後に発行された番号を 15 秒の試用期限内に入力します。再適用時にも新しい番号が必要です。別のターミナルから `stop` または `reset` を実行できます。終了コードは成功が 0、実行エラーが 1、入力エラーが 2、シグナルを受けて停止できた場合が 130 です。
@@ -137,7 +139,9 @@ AW3225QF と macOS 27.2.1 では、線形設定を 2.03 倍にしても CoreDisp
 
 ## 照合・復旧と制約
 
-- EDID の全ブロックを保持し、CTA HDR Static Metadata の有効な最大輝度コードと、該当ブロックのチェックサムだけを変更します。符号化値は `50 × 2^(code/32)` nits です。コード 0 は不明を表します。最低輝度コードを維持した場合も、最低輝度の換算値はピークに連動します。
+- CTA HDR Static Metadata に最大輝度欄があれば、そのコードと該当ブロックのチェックサムだけを変更します。コード 1〜255 の符号化値は `50 × 2^(code/32)` nits です。コード 0 と欄の省略は「未指定」と表示します。ピークが未指定の間は基準白の簡易調整を利用できません。最低輝度コードを維持した場合も、最低輝度の換算値はピークに連動します。
+- PQ 対応の HDR Static Metadata に最大輝度欄がないときは、同じ CTA 拡張の末尾に空きがある場合に限り、欄を 1 バイト追加します。後続のデータと詳細タイミング記述を移動し、長さ・オフセット・チェックサムを更新します。変更案を再解析し、許可した変更を逆にたどって元の全バイトと照合します。HDR ブロック自体の新設は行いません。
+- 製品 ID が 0 の HDMI 受信機など、個体を一意に照合できない機器への適用は拒否します。この場合も保存済みの EDID は `preview-file` で検証できます。
 - 適用前に IORegistry と AV サービスから同じ EDID が読めることを確認します。両方に `VirtualEDIDMode` がない場合も、現在の EDID を基準にプレビュー・保存・適用・解除ができます。専用オプションや事前に用意したファイルは不要です。
 - 「仮想モード不明」では、適用前から存在する上書きや、別のアプリによる同じ内容の再設定を区別できません。解除すると、その設定も失われることがあります。解除後は適用前の EDID に戻ったかを表示します。
 - 仮想モードがすでに有効な場合、値が不正または矛盾する場合、対象が一意に決まらない場合は新規適用を拒否します。最初に取得できたモードが途中で読めなくなった場合も監視を停止し、復旧記録を残します。

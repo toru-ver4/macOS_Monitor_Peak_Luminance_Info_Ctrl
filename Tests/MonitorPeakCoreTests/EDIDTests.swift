@@ -19,7 +19,98 @@ func hdrBlock(code: UInt8 = 138, average: UInt8 = 64) -> [UInt8] {
     return cta
 }
 
+func hdrWithoutMaximum() -> [UInt8] {
+    var block = [UInt8](repeating: 0, count: 128)
+    block.replaceSubrange(0..<8, with: [2, 3, 8, 0, 0xe3, 6, 7, 1])
+    return block
+}
+
 final class EDIDTests: XCTestCase {
+    func testInsertMaximumPreservesFollowingDataAndTimings() throws {
+        var block = hdrWithoutMaximum()
+        block[2] = 11
+        block[3] = 0x75 // Three base timings plus two CTA timings, as on the HDMI receiver.
+        block.replaceSubrange(8..<11, with: [0x42, 16, 31])
+        block.replaceSubrange(11..<47, with: UInt8(1)...36)
+        var other = [UInt8](repeating: 42, count: 128)
+        other[0] = 0x70
+        var data = syntheticEDID(extensions: [other, block, other])
+        for offset in [54, 72, 90] { data[offset] = 1 }
+        data[127] &-= 3
+        let edid = try EDID(data)
+        XCTAssertTrue(edid.needsMaximumInsertion)
+        XCTAssertNil(edid.maximumNits)
+        XCTAssertNil(WhiteScale(cap: 18_139_184, level: nil).estimate(current: 0.2, edid: edid))
+        for code: UInt8 in [1, 96, 128, 192, 224, 245, 255] {
+            let result = try edid.preview(EDID.nits(code))
+            var expected = data
+            expected.replaceSubrange(264..<304, with: [code] + block[8..<47])
+            expected[258] = 12
+            expected[260] = 0xe4
+            expected[383] &-= code &+ 2
+            XCTAssertEqual(result.data, expected)
+            let parsed = try EDID(result.data)
+            XCTAssertFalse(parsed.needsMaximumInsertion)
+            XCTAssertEqual(parsed.maximumNits, EDID.nits(code))
+            XCTAssertEqual(try parsed.preview(400).data, try edid.preview(400).data)
+        }
+    }
+
+    func testInsertionRequiresRealPadding() throws {
+        var block = hdrWithoutMaximum()
+        // Fill the data block collection up to one 18-byte DTD and one byte of padding.
+        for offset in [8, 40, 72] { block[offset] = 0x5f }
+        block[104] = 0x43
+        block[2] = 108
+        block[108] = 1
+        let result = try EDID(syntheticEDID(extensions: [block])).preview(400)
+        XCTAssertEqual(result.data[130], 109)
+        XCTAssertEqual(result.data[237], 1)
+        block[126] = 1
+        XCTAssertThrowsError(try EDID(syntheticEDID(extensions: [block])))
+        // A final zero belonging to the DTD cannot be consumed.
+        block[126] = 0
+        block[104] = 0x44
+        block[2] = 109
+        block[109] = 1
+        XCTAssertThrowsError(try EDID(syntheticEDID(extensions: [block])))
+    }
+
+    func testRejectsExcessNativeTimingsAndDuplicateShortBlocks() {
+        var block = hdrWithoutMaximum()
+        block[3] = 1
+        XCTAssertThrowsError(try EDID(syntheticEDID(extensions: [block])))
+        XCTAssertThrowsError(try EDID(syntheticEDID(extensions: [hdrWithoutMaximum(), hdrBlock()])))
+    }
+
+    func testInsertionWithOneFreeByteAndNoTimings() throws {
+        var block = hdrWithoutMaximum()
+        block[2] = 126
+        for offset in [8, 40, 72] { block[offset] = 0x5f }
+        block[104] = 0x55
+        let next = [UInt8](repeating: 0x70, count: 128)
+        let original = syntheticEDID(extensions: [block, next])
+        let output = try EDID(original).preview(400).data
+        XCTAssertEqual(output[130], 127)
+        XCTAssertEqual(output[137], 0x5f)
+        XCTAssertEqual(output.suffix(128), original.suffix(128))
+        block[2] = 127
+        block[104] = 0x56
+        XCTAssertThrowsError(try EDID(syntheticEDID(extensions: [block, next])))
+    }
+
+    func testUnspecifiedMaximumUsesExistingSlotAndHonorsAverage() throws {
+        let data = syntheticEDID(extensions: [hdrBlock(code: 0)])
+        let edid = try EDID(data)
+        XCTAssertNil(edid.maximumNits)
+        XCTAssertFalse(edid.needsMaximumInsertion)
+        XCTAssertThrowsError(try edid.preview(199))
+        let result = try edid.preview(400)
+        XCTAssertNil(result.originalMinimum)
+        XCTAssertNotNil(result.encodedMinimum)
+        XCTAssertEqual(result.data, syntheticEDID(extensions: [hdrBlock(code: 96)]))
+    }
+
     func testEncoding() throws {
         let edid = try EDID(syntheticEDID())
         for (nits, code) in [(400.0, 96), (800, 128), (1000, 138), (600, 115)] {
@@ -82,7 +173,6 @@ final class EDIDTests: XCTestCase {
         var damaged = data
         damaged[127] ^= 1
         for input in [syntheticEDID(extensions: []), Data(data.dropLast()), damaged,
-                      syntheticEDID(extensions: [hdrBlock(code: 0)]),
                       syntheticEDID(extensions: [hdrBlock(), hdrBlock()])] {
             XCTAssertThrowsError(try EDID(input))
         }

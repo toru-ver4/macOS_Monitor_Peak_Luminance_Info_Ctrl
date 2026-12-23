@@ -3,7 +3,7 @@ import XCTest
 
 private final class MockDisplay: DisplayBackend {
     var identity = DisplayIdentity(device: "device", connection: "connection")
-    let original = syntheticEDID()
+    var original = syntheticEDID()
     var override: Data?
     var separateRegistry: Data?
     var icc = "ICC 1"
@@ -75,6 +75,20 @@ final class SessionTests: XCTestCase {
 
     private func confirm(_ worker: DisplaySession) throws {
         try worker.confirm(generation: XCTUnwrap(worker.status.confirmation).generation)
+    }
+
+    func testInsertMaximumAndRestoreUnspecifiedOriginal() throws {
+        mock.original = syntheticEDID(extensions: [hdrWithoutMaximum()])
+        mock.reportedMode = .missing
+        let worker = session()
+        try worker.start()
+        XCTAssertEqual(worker.status.phase, .confirm)
+        XCTAssertEqual(try EDID(XCTUnwrap(mock.override)).maximumNits, 400)
+        XCTAssertEqual(try store.load()?.original, digest(mock.original))
+        try worker.stop()
+        XCTAssertEqual(worker.status.phase, .restored)
+        XCTAssertEqual(mock.snapshot.registryEDID, mock.original)
+        XCTAssertFalse(try store.hasRecoveryRecord())
     }
 
     func testApplyConfirmAndRelease() throws {

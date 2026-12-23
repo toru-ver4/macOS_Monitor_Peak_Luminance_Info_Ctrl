@@ -17,8 +17,11 @@ public struct PeakPreview {
 
 public struct EDID {
     public let data: Data
-    private let maximumIndex: Int
+    private let hdrIndex: Int
+    public let needsMaximumInsertion: Bool
+    /// Zero denotes an unspecified or absent peak. Use maximumNits for display.
     public let maximumCode: UInt8
+    public var maximumNits: Double? { maximumCode == 0 ? nil : Self.nits(maximumCode) }
     public let averageCode: UInt8?
     public let minimumCode: UInt8?
 
@@ -34,6 +37,10 @@ public struct EDID {
             throw PeakError("EDID ヘッダーまたは拡張数が不正です")
         }
         var candidates: [(index: Int, length: Int)] = []
+        // The native DTD count covers the entire EDID, including the base block.
+        func isTiming(_ index: Int) -> Bool { bytes[index] != 0 || bytes[index + 1] != 0 }
+        var timings = stride(from: 54, to: 126, by: 18).filter(isTiming).count
+        var nativeTimings = 0
         for base in stride(from: 0, to: bytes.count, by: 128) {
             guard bytes[base..<base + 128].reduce(UInt8(0), &+) == 0 else {
                 throw PeakError("EDID ブロックのチェックサムが不正です")
@@ -43,16 +50,17 @@ public struct EDID {
                 throw PeakError("未対応の CTA リビジョンです")
             }
             let end = Int(bytes[base + 2])
+            nativeTimings = max(nativeTimings, Int(bytes[base + 3] & 15))
             if end == 0 {
-                guard bytes[base + 3] & 15 == 0,
-                      bytes[base + 4..<base + 127].allSatisfy({ $0 == 0 }) else {
+                guard bytes[base + 4..<base + 127].allSatisfy({ $0 == 0 }) else {
                     throw PeakError("CTA のデータ領域が不正です")
                 }
                 continue
             }
-            guard (4...127).contains(end), Int(bytes[base + 3] & 15) <= (127 - end) / 18 else {
+            guard (4...127).contains(end) else {
                 throw PeakError("CTA のデータ境界が不正です")
             }
+            timings += stride(from: base + end, through: base + 127 - 18, by: 18).filter(isTiming).count
             var offset = base + 4
             while offset < base + end {
                 let header = bytes[offset]
@@ -72,6 +80,7 @@ public struct EDID {
                 offset += 1 + length
             }
         }
+        guard nativeTimings <= timings else { throw PeakError("ネイティブタイミング数が記述数を超えています") }
         guard candidates.count == 1, let candidate = candidates.first else {
             throw PeakError(candidates.isEmpty ? "HDR Static Metadata がありません" : "HDR Static Metadata が複数あります")
         }
@@ -80,15 +89,23 @@ public struct EDID {
         guard bytes[start + 2] & 0xF0 == 0, bytes[start + 3] == 1 else {
             throw PeakError("HDR Static Metadata のフラグに対応していません")
         }
-        guard candidate.length >= 4, bytes[start + 4] != 0 else {
-            throw PeakError("最大輝度が欠損または不明です")
+        if candidate.length == 3 {
+            // A zero at the end of a full timing descriptor is not padding.
+            let base = start / 128 * 128
+            let checksum = base + 127
+            var padding = base + Int(bytes[base + 2])
+            while padding + 18 <= checksum, isTiming(padding) { padding += 18 }
+            guard padding < checksum, bytes[padding..<checksum].allSatisfy({ $0 == 0 }) else {
+                throw PeakError("最大輝度欄を追加できる CTA 末尾の空き領域がありません")
+            }
         }
-        let maximum = bytes[start + 4]
+        let maximum = candidate.length >= 4 ? bytes[start + 4] : 0
         let average = candidate.length >= 5 ? bytes[start + 5] : 0
         let minimum = candidate.length >= 6 ? bytes[start + 6] : 0
-        guard average <= maximum else { throw PeakError("最大輝度が全画面平均を下回っています") }
+        guard maximum == 0 || average <= maximum else { throw PeakError("最大輝度が全画面平均を下回っています") }
         self.data = data
-        maximumIndex = start + 4
+        hdrIndex = start
+        needsMaximumInsertion = candidate.length == 3
         maximumCode = maximum
         averageCode = average == 0 ? nil : average
         minimumCode = minimum == 0 ? nil : minimum
@@ -109,16 +126,32 @@ public struct EDID {
               averageCode.map({ requested >= Self.nits($0) }) ?? true else {
             throw PeakError("符号化後の最大輝度が全画面平均を下回ります")
         }
-        let checksumIndex = maximumIndex / 128 * 128 + 127
+        let maximumIndex = hdrIndex + 4
+        let base = hdrIndex / 128 * 128
+        let checksumIndex = base + 127
         var bytes = Array(data)
-        bytes[maximumIndex] = code
-        bytes[checksumIndex] = bytes[checksumIndex] &+ maximumCode &- code
+        if needsMaximumInsertion {
+            bytes.remove(at: checksumIndex - 1)
+            bytes.insert(code, at: maximumIndex)
+            bytes[hdrIndex] += 1
+            bytes[base + 2] += 1
+        } else {
+            bytes[maximumIndex] = code
+        }
+        bytes[checksumIndex] = 0 &- bytes[base..<checksumIndex].reduce(UInt8(0), &+)
         let revised = Data(bytes)
         let parsed = try EDID(revised)
-        guard parsed.maximumCode == code,
-              zip(data, revised).enumerated().allSatisfy({
-                  $0.element.0 == $0.element.1 || [maximumIndex, checksumIndex].contains($0.offset)
-              }) else {
+        // Undo only the permitted edits and compare every byte, including other extensions.
+        if needsMaximumInsertion {
+            bytes.remove(at: maximumIndex)
+            bytes.insert(0, at: checksumIndex - 1)
+            bytes[hdrIndex] -= 1
+            bytes[base + 2] -= 1
+        } else {
+            bytes[maximumIndex] = maximumCode
+        }
+        bytes[checksumIndex] = data[data.startIndex + checksumIndex]
+        guard parsed.maximumCode == code, bytes.elementsEqual(data) else {
             throw PeakError("変更差分が不正です")
         }
         func minimum(at peak: Double) -> Double? {
@@ -126,7 +159,7 @@ public struct EDID {
         }
         let encoded = Self.nits(code)
         return PeakPreview(requested: requested, code: code, encoded: encoded,
-                           originalMinimum: minimum(at: Self.nits(maximumCode)),
+                           originalMinimum: maximumNits.flatMap(minimum),
                            encodedMinimum: minimum(at: encoded), data: revised)
     }
 }

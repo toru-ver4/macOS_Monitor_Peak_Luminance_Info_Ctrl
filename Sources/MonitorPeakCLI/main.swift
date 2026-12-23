@@ -8,6 +8,7 @@ private let help = """
   status                             現在値・仮想モード・復旧記録
   diagnose                           照合状況と取得元を読み取り専用で診断
   preview [--display ID] NITS          変更案
+  preview-file EDID.bin NITS          保存済み EDID の変更案（接続不要・読み取り専用）
   backup  [--display ID]               現在の EDID を保存
   apply   [--display ID] NITS --accept-risk
   watch   [--display ID] NITS --accept-risk
@@ -124,7 +125,8 @@ private func describe(_ screen: DisplaySnapshot, detailed: Bool, diagnostic: Boo
     } else {
         switch Result(catching: { try EDID(screen.registryEDID) }) {
         case .success(let edid):
-            value = String(format: "%.2f nits（コード %d）", EDID.nits(edid.maximumCode), edid.maximumCode)
+            value = edid.maximumNits.map { String(format: "%.2f nits（コード %d）", $0, edid.maximumCode) }
+                ?? "最大輝度は未指定"
         case .failure(let error): value = error.localizedDescription
         }
     }
@@ -180,6 +182,18 @@ private func runWhite(_ command: String, options: [String], environment: Executi
     return 0
 }
 
+private func printPreview(_ edid: EDID, _ preview: PeakPreview) {
+    let current = edid.maximumNits.map { String(format: "%.2f nits", $0) } ?? "未指定"
+    print(String(format: "現在 %@、希望 %.2f nits → %.2f nits（コード %d）",
+                 current, preview.requested, preview.encoded, preview.code))
+    if edid.needsMaximumInsertion { print("最大輝度欄を 1 バイト追加します") }
+    if let old = preview.originalMinimum, let new = preview.encodedMinimum {
+        print(String(format: "最低輝度の換算値 %.4f → %.4f nits", old, new))
+    } else if let new = preview.encodedMinimum {
+        print(String(format: "最低輝度の換算値 不明 → %.4f nits", new))
+    } else { print("最低輝度は不明です") }
+}
+
 private func run(_ arguments: [String]) throws -> Int32 {
     var args = arguments
     var demo = false
@@ -195,6 +209,21 @@ private func run(_ arguments: [String]) throws -> Int32 {
     }
     let command = args.first ?? "help"
     if ["help", "--help", "-h"].contains(command) { print(help); return 0 }
+
+    if command == "preview-file" {
+        guard args.count == 3, let nits = Double(args[2]), nits.isFinite else {
+            throw UsageError("preview-file EDID.bin NITS を指定してください")
+        }
+        let input = try FileHandle(forReadingFrom: URL(fileURLWithPath: args[1]))
+        defer { try? input.close() }
+        // Read one byte beyond the maximum EDID length to detect oversized files.
+        let edid = try EDID(input.read(upToCount: 256 * 128 + 1) ?? Data())
+        let preview = try edid.preview(nits)
+        printPreview(edid, preview)
+        print("元の EDID SHA-256 \(digest(edid.data))")
+        print("変更案 SHA-256 \(digest(preview.data))")
+        return 0
+    }
 
     let white = ["white-status", "white-auto", "white-fit", "white-set", "white-save", "white-apply", "white-restore"].contains(command)
     guard white || ["list", "status", "diagnose", "preview", "backup", "apply", "watch", "stop", "reset", "recover"].contains(command) else {
@@ -291,11 +320,7 @@ private func run(_ arguments: [String]) throws -> Int32 {
     let edid = try originalEDID(screen)
     guard let nits else { throw UsageError("nits 数値を指定してください") }
     let preview = try edid.preview(nits)
-    print(String(format: "現在 %.2f nits、希望 %.2f nits → %.2f nits（コード %d）",
-                 EDID.nits(edid.maximumCode), preview.requested, preview.encoded, preview.code))
-    if let old = preview.originalMinimum, let new = preview.encodedMinimum {
-        print(String(format: "最低輝度の換算値 %.4f → %.4f nits", old, new))
-    } else { print("最低輝度は不明です") }
+    printPreview(edid, preview)
     if !writes { return 0 }
 
     let interrupt = InterruptState()
@@ -358,7 +383,7 @@ private func run(_ arguments: [String]) throws -> Int32 {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if let worker = MonitorProcess.runWorker(arguments: arguments) { exit(worker) }
-stderr(startupWarning)
+if arguments.first != "preview-file" { stderr(startupWarning) }
 do { exit(try run(arguments)) }
 catch let error as UsageError { stderr(error.localizedDescription + "\n" + help); exit(2) }
 catch { stderr(error.localizedDescription); exit(1) }
