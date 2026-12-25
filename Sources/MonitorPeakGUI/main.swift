@@ -141,6 +141,7 @@ final class PeakModel: ObservableObject {
     }
 
     var screen: DisplaySnapshot? { screens.first { $0.selectionID == selected } }
+    var isBMD: Bool { screen?.isBMDReceiver == true }
 
     var original: EDID? {
         if let activeBaseline { return activeBaseline }
@@ -150,6 +151,7 @@ final class PeakModel: ObservableObject {
 
     var preview: PeakPreview? {
         guard let original, let value = custom ? customInput.value : Double(preset) else { return nil }
+        if isBMD && !active { return try? screen?.peakPreview(value, mode: mode, rounding: .atLeast) }
         return try? original.preview(value, rounding: .atLeast)
     }
 
@@ -261,9 +263,10 @@ final class PeakModel: ObservableObject {
                 backupReady = false
                 return
             }
+            _ = try screen.peakPreview(preview.encoded, mode: mode)
             worker = try MonitorProcess(environment: environment,
                                         request: ApplyRequest(snapshot: screen, nits: preview.encoded, mode: mode))
-            pendingWhite = autoWithPeak ? screen : nil
+            pendingWhite = autoWithPeak && !isBMD ? screen : nil
             whiteResult = ""
             activeBaseline = original
             active = true
@@ -427,6 +430,14 @@ struct PeakWindow: View {
         .onChange(of: model.whiteTab) { _, showing in if showing { model.readWhite() } }
         .onChange(of: model.selected) { _, _ in
             model.autoWithPeak = false
+            if model.isBMD {
+                model.whiteTab = false
+                model.mode = .temporary
+                model.custom = false
+                model.preset = 400
+            } else if !PeakModel.presets.contains(model.preset) {
+                model.preset = 400
+            }
             model.whiteResult = ""
             if model.whiteTab { model.readWhite() }
         }
@@ -463,6 +474,7 @@ struct PeakWindow: View {
             Image(systemName: "arrow.right").font(.title3.weight(.semibold))
                 .foregroundStyle(.secondary).accessibilityHidden(true)
             destination(white: true, title: "基準白の調整", detail: "HDR Reference White (203 nits)")
+                .disabled(model.isBMD)
         }
     }
 
@@ -512,7 +524,9 @@ struct PeakWindow: View {
                 row("適用方法", model.mode == .temporary ? "一時適用" : "復帰時に再適用")
             }
             Divider()
-            if !model.whiteResult.isEmpty {
+            if model.isBMD {
+                Text("BMD HDMI への一時適用中です。解除すると元の EDID に戻ります。")
+            } else if !model.whiteResult.isEmpty {
                 Label("基準白の調整結果", systemImage: "slider.horizontal.3").font(.headline)
                 Text(model.whiteResult).textSelection(.enabled)
                 Button("基準白の確認・調整へ") { model.whiteTab = true }
@@ -540,8 +554,10 @@ struct PeakWindow: View {
                 .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
             }
             Spacer(minLength: 0)
-            Text("基準白の復元は「基準白の調整」→「元の設定に戻す」で行います。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !model.isBMD {
+                Text("基準白の復元は「基準白の調整」→「元の設定に戻す」で行います。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Button("再適用を停止して解除", action: model.stop).controlSize(.large)
         }
     }
@@ -710,17 +726,21 @@ struct PeakWindow: View {
             HStack {
                 step(2, "ピーク輝度を選ぶ")
                 Spacer()
-                Picker("指定方法", selection: $model.custom) {
-                    Text("プリセット").tag(false)
-                    Text("カスタム").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 186)
+                if model.isBMD {
+                    Label("登録済み BMD HDMI", systemImage: "checkmark.shield").font(.callout)
+                } else {
+                    Picker("指定方法", selection: $model.custom) {
+                        Text("プリセット").tag(false)
+                        Text("カスタム").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 186)
+                }
             }
             Group {
-                if model.custom {
+                if model.custom && !model.isBMD {
                     customInput
                 } else {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-                        ForEach(PeakModel.presets, id: \.self) { nits in
+                        ForEach(model.isBMD ? DisplaySnapshot.bmdPresets : PeakModel.presets, id: \.self) { nits in
                             presetButton(nits)
                         }
                     }
@@ -782,17 +802,22 @@ struct PeakWindow: View {
     private var modeStep: some View {
         VStack(alignment: .leading, spacing: 9) {
             step(3, "適用方法を選ぶ")
-            Picker("適用方法", selection: $model.mode) {
-                Text("一時適用").tag(SessionMode.temporary)
-                Text("復帰時に再適用").tag(SessionMode.persistent)
-            }.pickerStyle(.segmented).labelsHidden().disabled(model.active)
-            Text(model.mode == .temporary
-                 ? "スリープから復帰しても再適用しません。"
-                 : "アプリ起動中に限り、スリープ復帰後に一度だけ再適用します。")
-                .font(.callout).foregroundStyle(.secondary)
-            Toggle("画面の確認後に基準白も約 203 nits に簡易調整", isOn: $model.autoWithPeak)
-                .disabled(model.active || model.screen == nil)
-                .help("対応する外付け画面の明るさを変更します。基準白の解除は別操作です。")
+            if model.isBMD {
+                Text("BMD HDMI は一時適用専用です。復帰時の再適用と基準白の調整は行いません。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker("適用方法", selection: $model.mode) {
+                    Text("一時適用").tag(SessionMode.temporary)
+                    Text("復帰時に再適用").tag(SessionMode.persistent)
+                }.pickerStyle(.segmented).labelsHidden().disabled(model.active)
+                Text(model.mode == .temporary
+                     ? "スリープから復帰しても再適用しません。"
+                     : "アプリ起動中に限り、スリープ復帰後に一度だけ再適用します。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Toggle("画面の確認後に基準白も約 203 nits に簡易調整", isOn: $model.autoWithPeak)
+                    .disabled(model.active || model.screen == nil)
+                    .help("対応する外付け画面の明るさを変更します。基準白の解除は別操作です。")
+            }
         }
     }
 

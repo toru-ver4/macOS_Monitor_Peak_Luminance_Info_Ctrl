@@ -4,6 +4,8 @@ import XCTest
 private final class MockDisplay: DisplayBackend {
     var identity = DisplayIdentity(device: "device", connection: "connection")
     var original = syntheticEDID()
+    var bmdPort: UUID?
+    var displayMode = "synthetic"
     var override: Data?
     var separateRegistry: Data?
     var icc = "ICC 1"
@@ -24,9 +26,16 @@ private final class MockDisplay: DisplayBackend {
     var snapshot: DisplaySnapshot {
         let current = override ?? original
         let mode = reportedMode ?? (override == nil ? .disabled : .enabled)
-        return DisplaySnapshot(identity: identity, model: "Synthetic", registryEDID: separateRegistry ?? current,
-                               serviceEDID: current, virtualMode: mode, hdr: hdr,
-                               icc: icc, displayMode: "synthetic", potentialEDR: 3, displayID: 10)
+        var display = DisplaySnapshot(identity: identity, model: bmdPort == nil ? "Synthetic" : "BMD HDMI",
+                                      registryEDID: separateRegistry ?? current, serviceEDID: current,
+                                      virtualMode: mode, hdr: hdr, icc: icc, displayMode: displayMode,
+                                      potentialEDR: 3, displayID: 10)
+        if let bmdPort {
+            display.receiver = BMDReceiver.identify(vendor: 2468, product: 0, serial: 1, name: display.model,
+                main: false, uuid: bmdPort, registered: bmdPort, registryHash: digest(display.registryEDID),
+                serviceHash: digest(display.serviceEDID))
+        }
+        return display
     }
 
     func displays() throws -> [DisplaySnapshot] {
@@ -75,6 +84,45 @@ final class SessionTests: XCTestCase {
 
     private func confirm(_ worker: DisplaySession) throws {
         try worker.confirm(generation: XCTUnwrap(worker.status.confirmation).generation)
+    }
+
+    // Opt in with the receiver's private backup. No connected hardware is used.
+    func testBMDPresetsAndRollbackWithSavedEDID() throws {
+        guard let file = ProcessInfo.processInfo.environment["MONITOR_PEAK_BMD_EDID"] else {
+            throw XCTSkip("Set MONITOR_PEAK_BMD_EDID to the original BMD HDMI binary")
+        }
+        mock.original = try Data(contentsOf: URL(fileURLWithPath: file))
+        mock.bmdPort = UUID()
+        mock.reportedMode = .missing
+        XCTAssertEqual(mock.snapshot.receiver, .original)
+        XCTAssertThrowsError(try originalEDID(mock.snapshot)) // Wrong resolution.
+        mock.displayMode = "3840×2160 @ 60.0 Hz"
+        XCTAssertThrowsError(try session(.persistent).start())
+        XCTAssertThrowsError(try session(nits: 600).start())
+        XCTAssertThrowsError(try session(nits: 401).start())
+        XCTAssertTrue(mock.calls.isEmpty)
+        for nits in DisplaySnapshot.bmdPresets {
+            let cli = try mock.snapshot.peakPreview(Double(nits), mode: .temporary)
+            let gui = try mock.snapshot.peakPreview(Double(nits), mode: .temporary, rounding: .atLeast)
+            XCTAssertEqual(cli.data, gui.data)
+            let worker = session(nits: gui.encoded)
+            try worker.start()
+            XCTAssertEqual(worker.status.phase, .confirm)
+            XCTAssertEqual(mock.override, cli.data)
+            XCTAssertEqual(mock.snapshot.receiver, .overridden)
+            XCTAssertThrowsError(try originalEDID(mock.snapshot))
+            try confirm(worker)
+            try worker.stop()
+            XCTAssertEqual(worker.status.phase, .restored)
+            XCTAssertEqual(mock.snapshot.receiver, .original)
+            XCTAssertFalse(try store.hasRecoveryRecord())
+        }
+        let worker = session()
+        try worker.start()
+        mock.displayMode = "1920×1080 @ 60.0 Hz"
+        XCTAssertThrowsError(try worker.tick(parentAlive: true, stopRequested: false))
+        try worker.stop()
+        XCTAssertNil(mock.override)
     }
 
     func testInsertMaximumAndRestoreUnspecifiedOriginal() throws {

@@ -82,6 +82,7 @@ public struct DisplaySnapshot: Sendable {
     public let issue: String?
     public let canSetVirtualEDID: Bool
     public let diagnostics: [String]
+    var receiver: BMDReceiver?
 
     public init(identity: DisplayIdentity, model: String, registryEDID: Data, serviceEDID: Data,
                 virtualMode: VirtualModeState, hdr: HDRState, icc: String?, displayMode: String, potentialEDR: Double,
@@ -134,4 +135,47 @@ public func selectDisplay(_ selection: String?, in displays: [DisplaySnapshot]) 
         throw PeakError("list の結果から --display ID で外付けディスプレイを 1 台選んでください")
     }
     return screen
+}
+
+// Product 0 / serial 1 is not a unique device ID. Restrict this exception to the
+// receiver EDID and the five exact variants verified in the HDMI capture tests.
+enum BMDReceiver: Equatable, Sendable {
+    case original, overridden
+
+    static let originalHash = "73710a15197255c15a15d7387a45f3a7894e377af6069c9f5208e70bb9024990"
+    static let replacements: [UInt8: String] = [
+        96:  "ec8ec08683f74fd72f184886f0f1cd6c9a1a23ad1008a5d7966f34bc9edf60df",
+        128: "cbd1d70428136919dbcaecc8f7ee80fda14d4f1e1d70df6aa2e3868cef0f16fc",
+        192: "dbfcb4d0233562a447e97d3fa189c4b1c4c202851bb931ee27e7a3ddf445baeb",
+        224: "cf89ca230ebda96ea28fec3dbf7835d5ec35a1985b8e9bcf65bc89f3cf0c1398",
+        245: "dcaee5c0182c161569de6eaab06bc6a6bc4ddde98d78250cf896bc60dad0c697"
+    ]
+
+    static func identify(vendor: UInt32, product: UInt32, serial: UInt32, name: String?,
+                         main: Bool, uuid: UUID?, registered: UUID?,
+                         registryHash: String?, serviceHash: String?) -> Self? {
+        guard vendor == 2468, product == 0, serial == 1, name == "BMD HDMI",
+              !main, let uuid, uuid == registered,
+              let registryHash, registryHash == serviceHash else { return nil }
+        if registryHash == originalHash { return .original }
+        return replacements.values.contains(registryHash) ? .overridden : nil
+    }
+}
+
+public extension DisplaySnapshot {
+    var isBMDReceiver: Bool { receiver != nil }
+    static let bmdPresets = [400, 800, 3200, 6400, 10000]
+
+    func peakPreview(_ requested: Double, mode: SessionMode, rounding: EDID.PeakRounding = .nearestCode) throws -> PeakPreview {
+        let original = try originalEDID(self)
+        let result = try original.preview(requested, rounding: rounding)
+        if isBMDReceiver {
+            guard mode == .temporary else { throw PeakError("BMD HDMI は一時適用専用です") }
+            guard Self.bmdPresets.contains(where: { Double($0) == requested }) || requested == result.encoded,
+                  BMDReceiver.replacements[result.code] == digest(result.data) else {
+                throw PeakError("BMD HDMI は 400 / 800 / 3200 / 6400 / 10000 nits のみ対応します")
+            }
+        }
+        return result
+    }
 }

@@ -7,6 +7,8 @@ private let help = """
   list                               外付け候補と選択 ID
   status                             現在値・仮想モード・復旧記録
   diagnose                           照合状況と取得元を読み取り専用で診断
+  bmd-register UUID                   BMD HDMI の接続先を 1 つ登録
+  bmd-unregister                      BMD HDMI の登録を解除
   preview [--display ID] NITS          変更案
   preview-file EDID.bin NITS          保存済み EDID の変更案（接続不要・読み取り専用）
   backup  [--display ID]               現在の EDID を保存
@@ -132,6 +134,7 @@ private func describe(_ screen: DisplaySnapshot, detailed: Bool, diagnostic: Boo
     }
     let number = screen.displayID.map { "画面 \($0)  " } ?? ""
     print("\(number)\(screen.selectionID)  \(screen.model)  \(value)")
+    if screen.isBMDReceiver { print("  登録済み BMD HDMI・一時適用専用（400 / 800 / 3200 / 6400 / 10000 nits）") }
     if detailed {
         let virtual = screen.virtualMode.description
         print("  仮想モード \(virtual)、HDR \(screen.hdr.rawValue)、\(screen.displayMode)、潜在 EDR \(screen.potentialEDR)")
@@ -209,6 +212,23 @@ private func run(_ arguments: [String]) throws -> Int32 {
     }
     let command = args.first ?? "help"
     if ["help", "--help", "-h"].contains(command) { print(help); return 0 }
+
+    if command == "bmd-register" || command == "bmd-unregister" {
+        guard !demo else { throw UsageError("デモでは BMD の登録を変更できません") }
+        let port: UUID?
+        if command == "bmd-register" {
+            guard args.count == 2, let uuid = UUID(uuidString: args[1]) else {
+                throw UsageError("diagnose に表示された BMD の UUID を指定してください")
+            }
+            port = uuid
+        } else {
+            guard args.count == 1 else { throw UsageError("bmd-unregister は引数不要です") }
+            port = nil
+        }
+        try RecoveryStore(root: RecoveryStore.standardRoot).setBMDPort(port)
+        print(port == nil ? "BMD 接続先の登録を解除しました" : "BMD 接続先を登録しました。diagnose で照合してください")
+        return 0
+    }
 
     if command == "preview-file" {
         guard args.count == 3, let nits = Double(args[2]), nits.isFinite else {
@@ -317,10 +337,10 @@ private func run(_ arguments: [String]) throws -> Int32 {
     if screen.virtualMode == .missing {
         print("仮想モードは不明です。現在の EDID を基準にします。")
     }
-    let edid = try originalEDID(screen)
     guard let nits else { throw UsageError("nits 数値を指定してください") }
-    let preview = try edid.preview(nits)
-    printPreview(edid, preview)
+    let mode: SessionMode = command == "watch" ? .persistent : .temporary
+    let preview = try screen.peakPreview(nits, mode: mode)
+    printPreview(try originalEDID(screen), preview)
     if !writes { return 0 }
 
     let interrupt = InterruptState()
@@ -333,7 +353,7 @@ private func run(_ arguments: [String]) throws -> Int32 {
         return source
     }
     defer { signals.forEach { $0.cancel() } }
-    let request = ApplyRequest(snapshot: screen, nits: nits, mode: command == "watch" ? .persistent : .temporary)
+    let request = ApplyRequest(snapshot: screen, nits: nits, mode: mode)
     let child = try MonitorProcess(environment: environment, request: request)
     do {
         var previous: String?

@@ -206,3 +206,30 @@ func bootSession() throws -> String {
     }
     return id.uuidString
 }
+
+extension RecoveryStore {
+    private var bmdPortURL: URL { root.appendingPathComponent("BMDPort.json") }
+
+    func bmdPort() throws -> UUID? {
+        guard let bytes = try readPrivateIfPresent(bmdPortURL) else { return nil }
+        return try JSONDecoder().decode(UUID.self, from: bytes)
+    }
+
+    // Use the EDID session lock so registration cannot change during recovery.
+    public func setBMDPort(_ port: UUID?) throws {
+        let lease = try lock()
+        try withExtendedLifetime(lease) {
+            guard try !hasRecoveryRecord() else { throw PeakError("復旧記録があります。先に stop / recover を実行してください") }
+            if let port {
+                if let existing = try bmdPort() {
+                    guard existing == port else { throw PeakError("別の接続先を登録済みです。先に bmd-unregister を実行してください") }
+                    return
+                }
+                try write(JSONEncoder().encode(port), to: bmdPortURL, exclusive: true)
+            } else if try readPrivateIfPresent(bmdPortURL) != nil {
+                try FileManager.default.removeItem(at: bmdPortURL)
+                try syncDirectory(root)
+            }
+        }
+    }
+}

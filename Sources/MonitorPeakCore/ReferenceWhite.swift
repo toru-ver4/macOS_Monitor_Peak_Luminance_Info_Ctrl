@@ -155,6 +155,7 @@ public extension ExecutionEnvironment {
 
     func white(_ action: WhiteAction, for selected: DisplaySnapshot, owner: UUID = UUID(),
                automatic: Bool = false, expected: Float? = nil) throws -> WhiteStatus {
+        guard !selected.isBMDReceiver else { throw PeakError("BMD HDMI は基準白の調整に対応していません") }
         let store: RecoveryStore
         if case .status = action { store = try RecoveryStore(readOnly: root) }
         else { store = try RecoveryStore(root: root) }
@@ -276,7 +277,7 @@ struct WhiteControl {
 
     private func checkedID(_ selected: DisplaySnapshot) throws -> UInt32 {
         let display = try uniqueDisplay(selected.identity, in: backend.displays())
-        guard let id = display.displayID, selected.displayID == id, display.hdr == .enabled,
+        guard !display.isBMDReceiver, let id = display.displayID, selected.displayID == id, display.hdr == .enabled,
               display.registryEDID == display.serviceEDID, (try? EDID(display.registryEDID)) != nil else {
             throw PeakError("同じ外付け HDR 画面を確認できません。接続と HDR 設定を確認してください")
         }

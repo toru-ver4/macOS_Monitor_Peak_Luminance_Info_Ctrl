@@ -157,7 +157,6 @@ public final class MacDisplayBackend: DisplayBackend {
         return external.map { id in
             let device = Device(display: id)
             let individual = "\(device.vendor):\(device.product):\(device.serial)"
-            let deviceID = device.valid ? digest(Data(individual.utf8)) : ""
             let possibleAV = av?.reads.filter { Device(edid: $0.edid) == device } ?? []
             let possibleRegistry = registry.filter { Device(edid: $0.edid) == device }
             let service = possibleAV.count == 1 ? possibleAV.first : nil
@@ -196,12 +195,45 @@ public final class MacDisplayBackend: DisplayBackend {
                 diagnostics.append("二経路の EDID を照合できません")
             }
 
+            let bmdHDMI = screen?.localizedName == "BMD HDMI"
+            var receiver: BMDReceiver?
+            var deviceID = device.valid ? digest(Data(individual.utf8)) : ""
+            var receiverIssue = bmdHDMI ? "検証済みの BMD HDMI の機器情報と一致しません"
+                : "製品 ID が 0 のため個体を照合できません。保存済み EDID は preview-file で確認できます"
+            if device.product == 0, device.vendor == 2468, let displayUUID,
+               let port = UUID(uuidString: displayUUID) {
+                do {
+                    let registered = try RecoveryStore(readOnly: RecoveryStore.standardRoot).bmdPort()
+                    receiver = BMDReceiver.identify(
+                        vendor: device.vendor, product: device.product, serial: device.serial,
+                        name: screen?.localizedName, main: CGDisplayIsMain(id) != 0,
+                        uuid: port, registered: registered,
+                        registryHash: io.map { digest($0.edid) }, serviceHash: service.map { digest($0.edid) })
+                    if let receiver {
+                        deviceID = digest(Data("BMD|\(individual)|\(port.uuidString)".utf8))
+                        diagnostics.append(receiver == .original ? "BMD 登録先と元 EDID が一致" : "BMD 登録先と検証済みの変更後 EDID が一致")
+                    } else {
+                        if CGDisplayIsMain(id) != 0 {
+                            receiverIssue = "BMD HDMI をメイン画面から外してください"
+                        } else if let registered, registered != port {
+                            receiverIssue = "登録した BMD HDMI の接続先と異なります"
+                        } else if registered == nil, graphicsMatches == 1,
+                           CGDisplayIsInMirrorSet(id) == 0, CGDisplayIsActive(id) != 0,
+                           device.serial == 1, bmdHDMI,
+                           let io, io.edid == service?.edid, digest(io.edid) == BMDReceiver.originalHash {
+                            receiverIssue = "BMD HDMI は未登録です。diagnose で接続先を確認してください"
+                            diagnostics.append("この接続先を登録する場合は monitor-peak bmd-register \(port.uuidString)")
+                        }
+                    }
+                } catch { receiverIssue = "BMD の登録情報を読み取れません。\(error.localizedDescription)" }
+            }
+
             let issue: String?
             if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsActive(id) == 0 {
                 issue = "ミラーリング中または非アクティブの画面です"
-            } else if device.product == 0 {
-                issue = "製品 ID が 0 のため個体を照合できません。保存済み EDID は preview-file で確認できます"
-            } else if !device.valid || graphicsMatches != 1 {
+            } else if (device.product == 0 || bmdHDMI) && receiver == nil {
+                issue = receiverIssue
+            } else if (!device.valid && receiver == nil) || graphicsMatches != 1 {
                 issue = "外付けディスプレイの個体を一意に照合できません"
             } else if service == nil || io?.registryID == nil || displayUUID == nil || screen == nil || mode == nil {
                 issue = "個体・接続と二経路の EDID を一意に照合できません"
@@ -215,7 +247,7 @@ public final class MacDisplayBackend: DisplayBackend {
                 connection = ""
             }
             let readings = [io?.mode, service?.mode].compactMap { $0 }
-            let snapshot = DisplaySnapshot(
+            var snapshot = DisplaySnapshot(
                 identity: DisplayIdentity(device: deviceID, connection: connection),
                 model: screen?.localizedName ?? "外付けディスプレイ",
                 registryEDID: io?.edid ?? Data(), serviceEDID: service?.edid ?? Data(),
@@ -224,6 +256,7 @@ public final class MacDisplayBackend: DisplayBackend {
                 displayMode: mode.map { "\($0.pixelWidth)×\($0.pixelHeight) @ \($0.refreshRate) Hz" } ?? "不明",
                 potentialEDR: potential, displayID: id, issue: issue, canSetVirtualEDID: set != nil,
                 diagnostics: diagnostics)
+            snapshot.receiver = issue == nil ? receiver : nil
             return (snapshot, service?.service)
         }
     }
@@ -330,14 +363,15 @@ public final class MacDisplayBackend: DisplayBackend {
             throw PeakError("IOKit 呼び出し直前に対象が変化しました")
         }
         if let edid {
-            let original = try originalEDID(match)
             let target = try EDID(edid)
-            guard let peak = target.maximumNits, edid != original.data, try original.preview(peak).data == edid else {
+            guard let peak = target.maximumNits, edid != match.registryEDID,
+                  try match.peakPreview(peak, mode: .temporary).data == edid else {
                 throw PeakError("許可されていない EDID 差分です")
             }
         } else {
             // Session.restore has verified the journal and the exact replacement bytes.
-            guard match.virtualMode == .enabled || match.virtualMode == .missing else {
+            guard match.receiver != .original,
+                  match.virtualMode == .enabled || match.virtualMode == .missing else {
                 throw PeakError("解除できる仮想モードがありません")
             }
         }

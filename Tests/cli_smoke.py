@@ -150,6 +150,15 @@ class CLISmoke(unittest.TestCase):
         self.assertFalse(self.record.exists())
         self.assertFalse(self.override.exists())
 
+    def test_bmd_registration_is_explicit_and_never_runs_in_demo(self):
+        self.assertIn("bmd-register", self.run_cli("help").stdout)
+        self.run_cli("bmd-register", str(uuid.uuid4()), expected=2)
+        self.run_cli("bmd-unregister", expected=2)
+        for args in [("bmd-register",), ("bmd-register", "invalid"), ("bmd-unregister", "extra")]:
+            result = subprocess.run([str(CLI), *args], capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_preview_file_without_display_or_recovery_access(self):
         def block(prefix):
             return prefix.ljust(127, b"\0") + bytes([-sum(prefix) % 256])

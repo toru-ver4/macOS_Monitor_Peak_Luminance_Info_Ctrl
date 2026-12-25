@@ -50,6 +50,14 @@ public func supportedEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
 
 public func originalEDID(_ snapshot: DisplaySnapshot) throws -> EDID {
     let edid = try supportedEDID(snapshot)
+    if let receiver = snapshot.receiver {
+        guard receiver == .original, digest(edid.data) == BMDReceiver.originalHash else {
+            throw PeakError("BMD HDMI が元の EDID ではありません。stop / recover で確認してください")
+        }
+        guard snapshot.displayMode.hasPrefix("3840×2160 @ "), snapshot.icc != nil else {
+            throw PeakError("BMD HDMI では 3840×2160 と ICC の確認が必要です")
+        }
+    }
     guard snapshot.virtualMode != .enabled else { throw PeakError("仮想 EDID が有効です。復旧状態を確認してください") }
     return edid
 }
@@ -136,7 +144,7 @@ public final class DisplaySession {
               (snapshot.virtualMode == .missing) == request.startedWithoutMode else {
             throw PeakError("選択後に EDID または仮想モードが変化しました")
         }
-        let preview = try edid.preview(request.nits)
+        let preview = try snapshot.peakPreview(request.nits, mode: request.mode)
         let backup = try store.backup(snapshot)
         guard preview.data != edid.data else {
             status = SessionStatus(phase: .unchanged, message: "同じ輝度コードです", deadline: nil)
@@ -168,6 +176,7 @@ public final class DisplaySession {
         guard let baseline, let replacement else { throw PeakError("元 EDID がありません") }
         let snapshot = try current()
         guard try originalEDID(snapshot).data == baseline.registryEDID,
+              !baseline.isBMDReceiver || (snapshot.receiver == .original && snapshot.displayMode == baseline.displayMode),
               snapshot.virtualMode == baseline.virtualMode else {
             throw PeakError("適用直前に EDID または仮想モードが変化しました")
         }
@@ -213,6 +222,8 @@ public final class DisplaySession {
 
     private func matchesReplacement(_ read: DisplaySnapshot) -> Bool {
         read.virtualMode.matches(applied: true, allowMissing: request.startedWithoutMode)
+            && (baseline?.isBMDReceiver != true || (read.receiver == .overridden
+                && read.hdr == .enabled && read.displayMode == baseline?.displayMode))
             && read.registryEDID == replacement && read.serviceEDID == replacement
     }
 
